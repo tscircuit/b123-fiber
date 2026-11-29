@@ -453,8 +453,14 @@ export function registerSketches(ctx: KernelContext): Record<string, KernelHandl
     },
     TangentArc(args, kwargs) {
       const points = pointArgs(args, kwargs); if (points.length !== 2) throw new Error('TangentArc requires two points')
-      const fromFirst = kwargs.tangent_from_first ?? true
-      return curveShape(ctx, r.makeTangentArc(local(ctx, points[fromFirst ? 0 : 1]!), tuple(kwargs.tangent), local(ctx, points[fromFirst ? 1 : 0]!)))
+      const fromFirst = kwargs.tangent_from_first ?? true, wp = plane(ctx), localDir = unit(tuple(kwargs.tangent))
+      const worldDir = unit(plus(plus(times(tuple(wp.xDir), localDir[0]), times(tuple(wp.yDir), localDir[1])), times(tuple(wp.zDir), localDir[2])))
+      const firstPoint = local(ctx, points[0]), secondPoint = local(ctx, points[1])
+      if (fromFirst) return curveShape(ctx, r.makeTangentArc(firstPoint, worldDir, secondPoint))
+      const chordUnit = unit(minus(secondPoint, firstPoint))
+      const chordDot = worldDir[0] * chordUnit[0] + worldDir[1] * chordUnit[1] + worldDir[2] * chordUnit[2]
+      const startDir = unit(minus(times(chordUnit, 2 * chordDot), worldDir))
+      return curveShape(ctx, r.makeTangentArc(firstPoint, startDir, secondPoint))
     },
     Airfoil(args, kwargs) {
       const p = params(args, kwargs, ['airfoil_code', 'n_points', 'finite_te', 'mode'], { n_points: 50, finite_te: false }); const code = String(p.airfoil_code).replace('NACA', '').trim()

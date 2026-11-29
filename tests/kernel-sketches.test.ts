@@ -118,4 +118,33 @@ describe('browser OpenCascade sketches', () => {
     expect(() => shape('IntersectingLine', [[0, 0], [1, 0], shape('CenterArc', [[5, 0], 2, 0, 360])])).toThrow(/curved intersections/)
     expect(() => shape('IntersectingLine', [[0, 0], [1, 0], shape('Rectangle', [10, 10])])).toThrow(/surface intersections/)
   })
+
+  test('TangentArc honors tangent_from_first=false orientation and active workplane tangent vectors', () => {
+    const endTangentArc = shape('TangentArc', [[0, 0], [10, 10]], { tangent: [0, 1], tangent_from_first: false })
+    expect(kernel.context.replicad.measureLength(endTangentArc.shape)).toBeCloseTo(5 * Math.PI, 6)
+    if (!('startPoint' in endTangentArc.shape)) {
+      throw new Error('Expected curve with startPoint and endPoint')
+    }
+    const startTuple = endTangentArc.shape.startPoint.toTuple()
+    const endTuple = endTangentArc.shape.endPoint.toTuple()
+    expect(startTuple[0]).toBeCloseTo(0, 6)
+    expect(startTuple[1]).toBeCloseTo(0, 6)
+    expect(endTuple[0]).toBeCloseTo(10, 6)
+    expect(endTuple[1]).toBeCloseTo(10, 6)
+    const quarterBounds = endTangentArc.shape.boundingBox.bounds
+    expect(quarterBounds[0][0]).toBeGreaterThanOrEqual(-1e-6)
+    expect(quarterBounds[1][1]).toBeLessThanOrEqual(10 + 1e-6)
+
+    const xzPlane = new KernelPlane([0, 0, 0], [1, 0, 0], [0, -1, 0])
+    kernel.context.builders.push({ kind: 'BuildLine', shape: null, pending: [], plane: xzPlane, locations: [] })
+    try {
+      const xzArc = shape('TangentArc', [[0, 0], [10, 10]], { tangent: [0, 1] })
+      expect(kernel.context.replicad.measureLength(xzArc.shape)).toBeCloseTo(5 * Math.PI, 6)
+      const bounds = xzArc.shape.boundingBox.bounds
+      expect(Math.abs(bounds[0][1])).toBeLessThan(1e-6)
+      expect(Math.abs(bounds[1][1])).toBeLessThan(1e-6)
+    } finally {
+      kernel.context.builders.pop()
+    }
+  })
 })
