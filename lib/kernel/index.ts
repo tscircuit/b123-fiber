@@ -304,6 +304,12 @@ export class BrowserKernel {
             const explicitMode = entry.props.mode === undefined ? undefined : enumName(this.decode(entry.props.mode))
             for (const shape of output) this.publish(builder, [shape], explicitMode ?? shape.mode ?? (replacementOperations.has(entry.type) ? 'REPLACE' : entry.type.endsWith('Hole') || entry.type === 'Hole' ? 'SUBTRACT' : 'ADD'))
           })
+          if (builder.shape && (builder as any).joints) {
+            ;(builder.shape as any).joints = { ...(builder as any).joints }
+            for (const j of Object.values((builder.shape as any).joints) as any[]) {
+              if (j && j.parent === builder) j.parent = builder.shape
+            }
+          }
           result = builder.shape ? [builder.shape] : builder.pending
           if (planes.length > 1) {
             const inverse = this.method(planes[0]!.location, 'inverse')

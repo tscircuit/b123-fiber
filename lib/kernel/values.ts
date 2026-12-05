@@ -9,6 +9,7 @@ const degrees = (value: number) => value * 180 / Math.PI
 const enumName = (value: any) => String(value?.$enum ?? value ?? '').split('.').at(-1)!
 const param = (args: any[], kwargs: Record<string, any>, index: number, name: string, fallback?: any) => kwargs[name] !== undefined ? kwargs[name] : args[index] !== undefined ? args[index] : fallback
 const unsupported = (name: string): never => { throw new Error(`${name} is not implemented by the browser OpenCascade bindings`) }
+import { computeJointRelativeTo, connectJoints, createKernelJoint, createRotationLocation, orderedRotationMatrix } from './joints'
 
 /** Build123d vectors are values; they do not need OpenCascade heap allocations. */
 export class KernelVector {
@@ -259,6 +260,7 @@ function sortKey(value: any, selector: any, ctx: KernelContext): number {
 export function getProperty(target: any, name: string, ctx: KernelContext): any {
   if (name.startsWith('_')) throw new Error('Private members are not accessible')
   if (/^Build(Part|Sketch|Line)$/.test(target?.kind)) {
+    if (name === 'joints') return (target as any).joints ?? (target.shape as any)?.joints ?? ((target as any).joints = {})
     if (['part', 'sketch', 'line', 'shape'].includes(name)) return target.shape
     if (target.shape) return getProperty(target.shape, name, ctx)
   }
@@ -431,7 +433,7 @@ export function callMethod(target: any, name: string, args: any[] = [], kwargs: 
       case 'offset': return new KernelPlane(target.origin.add(target.z_dir.multiply(arg(0, 'amount'))), target.x_dir, target.z_dir)
       case 'to_local_coords': { const value = arg(0, 'obj'); if (isKernelShape(value)) return applyLocation(value, new KernelLocation(undefined, undefined, inverseRigid(target.location.matrix)), ctx); return planeCoords(target, value, true) }
       case 'from_local_coords': { const value = arg(0, 'obj'); if (isKernelShape(value)) return applyLocation(value, target.location, ctx); return planeCoords(target, value, false) }
-      case 'rotated': { const [x, y, z] = vectorTuple(arg(0, 'rotation')); const m = multiplyMatrices(target.location.matrix, eulerMatrix([x, y, z])); return new KernelPlane(target.origin, transformPoint(m, [1, 0, 0], true), transformPoint(m, [0, 0, 1], true)) }
+      case 'rotated': { const [x, y, z] = vectorTuple(arg(0, 'rotation')); const m = multiplyMatrices(target.location.matrix, orderedRotationMatrix([x, y, z], arg(1, 'ordering'))); return new KernelPlane(target.origin, transformPoint(m, [1, 0, 0], true), transformPoint(m, [0, 0, 1], true)) }
       case 'shift_origin': return new KernelPlane(arg(0, 'locator'), target.x_dir, target.z_dir)
       case 'move': case 'moved': { const loc = args[0] instanceof KernelLocation ? args[0] : new KernelLocation(args[0]); return new KernelPlane(transformPoint(loc.matrix, target.origin), transformPoint(loc.matrix, target.x_dir, true), transformPoint(loc.matrix, target.z_dir, true)) }
       case 'contains': { const value = arg(0, 'obj'); if (value instanceof KernelAxis) return Math.abs(target.z_dir.dot(value.direction)) < EPS && Math.abs(target.z_dir.dot(value.position.sub(target.origin))) < EPS; return Math.abs(target.z_dir.dot(vector(value).sub(target.origin))) < arg(1, 'tolerance', EPS) }
@@ -529,9 +531,15 @@ export function callMethod(target: any, name: string, args: any[] = [], kwargs: 
   }
   if (target?.__cadValue?.endsWith('Joint') && ['connect_to', 'relative_to'].includes(name)) {
     const other = arg(0, 'other')
-    if (name === 'relative_to') { const first = target.location instanceof KernelLocation ? target.location : new KernelLocation(), second = other.location instanceof KernelLocation ? other.location : new KernelLocation(); return new KernelLocation(undefined, undefined, multiplyMatrices(first.matrix, inverseRigid(second.matrix))) }
-    if (args.length > 1 || Object.keys(kwargs).some(key => key !== 'other')) return unsupported('joint angular and linear motion constraints')
-    return target.connect_to(other)
+    const motionKwargs: Record<string, any> = { ...kwargs }
+    delete motionKwargs.other
+    if (args.length > 1) {
+      if (target.__cadValue === 'LinearJoint') motionKwargs.position ??= args[1]
+      else if (target.__cadValue === 'BallJoint') motionKwargs.angles ??= args[1]
+      else if (target.__cadValue === 'CylindricalJoint') { motionKwargs.position ??= args[1]; if (args.length > 2) motionKwargs.angle ??= args[2] }
+      else motionKwargs.angle ??= args[1]
+    }
+    return name === 'relative_to' ? computeJointRelativeTo(target, other, motionKwargs) : connectJoints(target, other, motionKwargs, ctx)
   }
   if (target && typeof target[name] === 'function') { if (Object.keys(kwargs).length) return unsupported(`${target?.kind ?? target?.__cadValue ?? 'value'}.${name} keyword arguments`); return target[name](...args) }
   return unsupported(`${target?.kind ?? target?.__cadValue ?? 'value'}.${name}`)
@@ -635,10 +643,10 @@ export function registerValues(ctx: KernelContext): Record<string, KernelHandler
     Vector: (a, k) => a.length > 1 || 'X' in k || 'Y' in k || 'Z' in k ? new KernelVector(param(a, k, 0, 'X', 0), param(a, k, 1, 'Y', 0), param(a, k, 2, 'Z', 0)) : vector(param(a, k, 0, 'v', [0, 0, 0])),
     Axis: (a, k) => new KernelAxis(param(a, k, 0, 'origin', k.position ?? [0, 0, 0]), param(a, k, 1, 'direction', [0, 0, 1])),
     Plane: (a, k) => { const input = param(a, k, 0, 'origin', [0, 0, 0]); if (input instanceof KernelPlane) return new KernelPlane(input.origin, input.x_dir, input.z_dir); if (isKernelShape(input)) { const normal = vector((input.shape as any).normalAt()); const x = Math.abs(normal.X) < 0.9 ? [1, 0, 0] : [0, 1, 0]; return new KernelPlane(shapeCenter(input, ctx), x, normal) } return new KernelPlane(input, param(a, k, 1, 'x_dir', [1, 0, 0]), param(a, k, 2, 'z_dir', [0, 0, 1])) },
-    Location: (a, k) => { const input = param(a, k, 0, 'position', [0, 0, 0]); if (input instanceof KernelLocation) return new KernelLocation(undefined, undefined, input.matrix.map(row => [...row])); if (input instanceof KernelPlane) return input.location; if (a.length >= 3 || 'angle' in k) { const matrix = axisAngleMatrix(param(a, k, 1, 'axis', [0, 0, 1]), param(a, k, 2, 'angle', 0)); vectorTuple(input).forEach((coordinate, i) => { matrix[i][3] = coordinate }); return new KernelLocation(undefined, undefined, matrix) } return new KernelLocation(input, param(a, k, 1, 'orientation', [0, 0, 0])) },
+    Location: (a, k) => { const input = param(a, k, 0, 'position', [0, 0, 0]); if (input instanceof KernelLocation) return new KernelLocation(undefined, undefined, input.matrix.map(row => [...row])); if (input instanceof KernelPlane) return input.location; if (a.length >= 3 || 'angle' in k) { const axisArg = param(a, k, 1, 'axis', [0, 0, 1]), axisDir = axisArg instanceof KernelAxis ? axisArg.direction : axisArg; const matrix = axisAngleMatrix(axisDir, param(a, k, 2, 'angle', 0)); vectorTuple(input).forEach((coordinate, i) => { matrix[i][3] = coordinate }); return new KernelLocation(undefined, undefined, matrix) } const ord = param(a, k, 2, 'ordering'); if (ord != null) { const m = orderedRotationMatrix(vectorTuple(param(a, k, 1, 'orientation', [0, 0, 0])), ord); vectorTuple(input).forEach((coordinate, i) => { m[i][3] = coordinate }); return new KernelLocation(undefined, undefined, m) } return new KernelLocation(input, param(a, k, 1, 'orientation', [0, 0, 0])) },
     Pos: (a, k) => new KernelLocation(a.length === 1 && typeof a[0] !== 'number' ? a[0] : [param(a, k, 0, 'X', k.x ?? 0), param(a, k, 1, 'Y', k.y ?? 0), param(a, k, 2, 'Z', k.z ?? 0)]),
-    Rot: (a, k) => new KernelLocation([0, 0, 0], a.length === 1 && typeof a[0] !== 'number' ? a[0] : [param(a, k, 0, 'X', k.x ?? 0), param(a, k, 1, 'Y', k.y ?? 0), param(a, k, 2, 'Z', k.z ?? 0)]),
-    Rotation: (a, k) => new KernelLocation([0, 0, 0], a.length === 1 && typeof a[0] !== 'number' ? a[0] : [param(a, k, 0, 'X', 0), param(a, k, 1, 'Y', 0), param(a, k, 2, 'Z', 0)]),
+    Rot: (a, k) => createRotationLocation(a, k),
+    Rotation: (a, k) => createRotationLocation(a, k),
     Matrix: (a, k) => new KernelMatrix(param(a, k, 0, 'matrix')),
     Color: (a, k) => new KernelColor(param(a, k, 0, 'red', k.color ?? 'white'), param(a, k, 1, 'green'), param(a, k, 2, 'blue'), param(a, k, 3, 'alpha', 1)),
     'Color.categorical_set': (a, k) => Array.from({ length: param(a, k, 0, 'color_count', 12) }, (_, index) => { const color = new ThreeColor().setHSL(index * 0.61803398875 % 1, 0.65, 0.55); return new KernelColor(color.getHex()) }),
@@ -732,8 +740,7 @@ export function registerValues(ctx: KernelContext): Record<string, KernelHandler
   for (const name of ['solids', 'faces', 'wires', 'edges', 'vertices', 'shells']) handlers[name] = () => { const current = ctx.current(); return current?.shape ? topology(current.shape, name, ctx) : current?.pending.flatMap(shape => topology(shape, name, ctx)) ?? [] }
   for (const name of ['solid', 'face', 'wire', 'edge', 'vertex', 'shell']) handlers[name] = () => { const shapes = handlers[name === 'vertex' ? 'vertices' : `${name}s`]([], {}, ctx); if (shapes.length !== 1) throw new Error(`Expected one ${name}, found ${shapes.length}`); return shapes[0] }
   for (const name of ['Joint', 'RigidJoint', 'RevoluteJoint', 'LinearJoint', 'CylindricalJoint', 'BallJoint']) {
-    const handler = jointHandler(name)
-    handlers[name] = (a, k) => { const joint = handler(a, k, ctx); joint.connect_to = (other: any) => { const first = joint.location instanceof KernelLocation ? joint.location : new KernelLocation(), second = other.location instanceof KernelLocation ? other.location : new KernelLocation(); const transformed = applyLocation(wrappedShape(other.parent), new KernelLocation(undefined, undefined, multiplyMatrices(first.matrix, inverseRigid(second.matrix))), ctx); other.parent.shape = transformed.shape; joint.connected_to = other; other.connected_to = joint; return null }; return joint }
+    handlers[name] = (a, k) => createKernelJoint(name, a, k, ctx)
   }
   return handlers
 }
