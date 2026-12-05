@@ -1,4 +1,5 @@
 import type { AnyShape, Drawing, Edge, Face, Plane, Point, Wire } from 'replicad'
+import { makeConstrainedArcs, makeConstrainedLines, makeHelixWire, solveDoubleTangentArc, solveIntersectingLine, trimEdgeToLimit } from './constrained-curves'
 import { isKernelShape, shapeValue, type KernelContext, type KernelHandler, type KernelShape } from './types'
 
 type P = [number, number, number]
@@ -303,24 +304,7 @@ export function registerSketches(ctx: KernelContext): Record<string, KernelHandl
       const p = params(args, kwargs, ['start', 'direction', 'other', 'mode'])
       const start = local(ctx, tuple(p.start)), wp = plane(ctx), direction = unit(tuple(p.direction))
       const u = unit(plus(plus(times(tuple(wp.xDir), direction[0]), times(tuple(wp.yDir), direction[1])), times(tuple(wp.zDir), direction[2])))
-      if (!isKernelShape(p.other) || p.other.shape.faces.length || p.other.shape.solids.length) throw new TypeError('IntersectingLine requires an edge, wire or curve; surface intersections are not supported')
-      const targets = p.other.shape instanceof r.Edge ? [p.other.shape] : p.other.shape.edges
-      if (!targets.length || targets.some(e => e.geomType !== 'LINE')) throw new Error('Browser IntersectingLine currently supports straight-edge targets; curved intersections are unavailable')
-      const distances: number[] = []
-      for (const target of targets) {
-        const a = tuple(target.startPoint), b = tuple(target.endPoint), v = minus(b, a), w = minus(a, start), n = cross(u, v), denominator = dot(n, n)
-        if (denominator < 1e-20 * dot(v, v)) continue
-        const t = dot(cross(w, v), n) / denominator, s = dot(cross(w, u), n) / denominator
-        const axisPoint = plus(start, times(u, t)), targetPoint = plus(a, times(v, s))
-        if (norm(minus(axisPoint, targetPoint)) > 1e-6) throw new Error('IntersectingLine targets must lie in the same plane as its start and direction')
-        if (s >= -1e-6 / norm(v) && s <= 1 + 1e-6 / norm(v)) distances.push(Math.abs(t))
-      }
-      if (!distances.length) throw new Error('No intersections found')
-      const length = Math.min(...distances)
-      if (length < 1e-9) throw new Error('Intersection coincides with the start; cannot create a zero-length line')
-      // build123d measures the nearest extended-axis crossing and creates the
-      // resulting edge in the supplied positive direction, including crossings behind start.
-      return curveShape(ctx, r.makeLine(start, plus(start, times(u, length))))
+      return curveShape(ctx, solveIntersectingLine(ctx, start, u, p.other))
     },
     Polyline(args, kwargs) {
       const pts = pointArgs(args, kwargs).map(p => local(ctx, p)); if (pts.length < 2) throw new Error('Polyline needs at least two points')
@@ -354,12 +338,19 @@ export function registerSketches(ctx: KernelContext): Record<string, KernelHandl
     },
     EllipticalCenterArc(args, kwargs) {
       const p = params(args, kwargs, ['center', 'x_radius', 'y_radius', 'start_angle'], { start_angle: 0, arc_size: 90, rotation: 0 })
-      if (typeof p.arc_size !== 'number') throw new Error('Geometric ellipse arc limits are not yet supported by the browser kernel')
       const wp = plane(ctx), center = local(ctx, tuple(p.center)), x = tuple(wp.xDir), y = tuple(wp.yDir), rotation = p.rotation * rad
-      const xDir = plus(times(x, Math.cos(rotation)), times(y, Math.sin(rotation)))
-      let a = p.start_angle * rad, b = (p.start_angle + p.arc_size) * rad, normal = tuple(wp.zDir)
-      let major = positive(p.x_radius, 'x_radius'), minor = positive(p.y_radius, 'y_radius'), direction = xDir
-      if (minor > major) { [major, minor] = [minor, major]; direction = cross(normal, direction); a -= Math.PI / 2; b -= Math.PI / 2 }
+      const xDir = plus(times(x, Math.cos(rotation)), times(y, Math.sin(rotation))), normal = tuple(wp.zDir)
+      let major = positive(p.x_radius, 'x_radius'), minor = positive(p.y_radius, 'y_radius'), direction = xDir, shift = 0
+      if (minor > major) { [major, minor] = [minor, major]; direction = cross(normal, direction); shift = -Math.PI / 2 }
+      if (typeof p.arc_size !== 'number') {
+        const startRad = p.start_angle * rad + shift
+        const ccw = r.makeEllipseArc(major, minor, startRad, startRad + 2 * Math.PI - 1e-7, center, normal, direction)
+        const cw = r.cast(r.makeEllipseArc(major, minor, startRad - 2 * Math.PI + 1e-7, startRad, center, normal, direction).wrapped.Reversed()) as Edge
+        const candidates = [trimEdgeToLimit(ctx, ccw, p.arc_size), trimEdgeToLimit(ctx, cw, p.arc_size)].filter((e): e is Edge => e != null).sort((e1, e2) => r.measureLength(e1) - r.measureLength(e2))
+        if (!candidates.length) throw new Error('EllipticalCenterArc does not intersect arc limit')
+        return curveShape(ctx, candidates[0]!)
+      }
+      const a = p.start_angle * rad + shift, b = (p.start_angle + p.arc_size) * rad + shift
       let shape = r.makeEllipseArc(major, minor, Math.min(a, b), Math.max(a, b), center, normal, direction)
       if (p.arc_size < 0) shape = r.cast(shape.wrapped.Reversed()) as Edge
       return curveShape(ctx, shape)
@@ -398,9 +389,22 @@ export function registerSketches(ctx: KernelContext): Record<string, KernelHandl
     },
     JernArc(args, kwargs) {
       const p = params(args, kwargs, ['start', 'tangent', 'radius', 'arc_size', 'mode'])
-      if (typeof p.arc_size !== 'number') throw new Error('Geometric JernArc limits are not yet supported by the browser kernel')
-      const start = tuple(p.start), tangent = unit(tuple(p.tangent)), size = p.arc_size, n = times([-tangent[1], tangent[0], 0], Math.sign(size)), center = plus(start, times(n, Math.abs(p.radius)))
-      return arcMetadata(curveShape(ctx, circularArc(ctx, center, Math.abs(p.radius), Math.atan2(start[1] - center[1], start[0] - center[0]) / rad, size)), local(ctx, center), Math.abs(p.radius))
+      const start = tuple(p.start), tangent = unit(tuple(p.tangent)), radius = Math.abs(p.radius)
+      if (typeof p.arc_size !== 'number') {
+        const candidates: { edge: Edge; center: P }[] = []
+        for (const side of [1, -1]) {
+          const c = plus(start, times([-tangent[1] * side, tangent[0] * side, 0], radius))
+          const sDeg = Math.atan2(start[1] - c[1], start[0] - c[0]) / rad
+          const full = circularArc(ctx, c, radius, sDeg, side * (360 - 1e-4))
+          const trimmed = trimEdgeToLimit(ctx, full, p.arc_size)
+          if (trimmed) candidates.push({ edge: trimmed, center: c })
+        }
+        if (!candidates.length) throw new Error('JernArc does not intersect arc limit')
+        candidates.sort((a, b) => r.measureLength(a.edge) - r.measureLength(b.edge))
+        return arcMetadata(curveShape(ctx, candidates[0]!.edge), local(ctx, candidates[0]!.center), radius)
+      }
+      const size = p.arc_size, n = times([-tangent[1], tangent[0], 0], Math.sign(size)), center = plus(start, times(n, radius))
+      return arcMetadata(curveShape(ctx, circularArc(ctx, center, radius, Math.atan2(start[1] - center[1], start[0] - center[0]) / rad, size)), local(ctx, center), radius)
     },
     FilletPolyline(args, kwargs) {
       let pts = pointArgs(args, kwargs); if (pts.length < 2) throw new Error('FilletPolyline requires at least two points')
@@ -423,7 +427,18 @@ export function registerSketches(ctx: KernelContext): Record<string, KernelHandl
       for (let i = 0; i < (close ? count : count - 1); i++) { const next = (i + 1) % count; if (dot(minus(incoming[next]!, outgoing[i]!), minus(pts[next]!, pts[i]!)) < -1e-6) throw new Error('Adjacent fillets overlap'); if (norm(minus(incoming[next]!, outgoing[i]!)) > 1e-9) edges.push(r.makeLine(local(ctx, outgoing[i]!), local(ctx, incoming[next]!))); if (arcs[next]) edges.push(arcs[next]!) }
       return curveShape(ctx, r.assembleWire(edges), 'Wire')
     },
-    CenterArc(args, kwargs) { const p = params(args, kwargs, ['center', 'radius', 'start_angle', 'arc_size', 'mode']); if (typeof p.arc_size !== 'number') throw new Error('CenterArc geometric arc limits are not yet supported by the browser kernel'); return arcMetadata(curveShape(ctx, circularArc(ctx, tuple(p.center), p.radius, p.start_angle, p.arc_size)), local(ctx, tuple(p.center)), p.radius) },
+    CenterArc(args, kwargs) {
+      const p = params(args, kwargs, ['center', 'radius', 'start_angle', 'arc_size', 'mode'])
+      const center = tuple(p.center)
+      if (typeof p.arc_size !== 'number') {
+        const ccw = circularArc(ctx, center, p.radius, p.start_angle, 360 - 1e-4)
+        const cw = circularArc(ctx, center, p.radius, p.start_angle, -(360 - 1e-4))
+        const candidates = [trimEdgeToLimit(ctx, ccw, p.arc_size), trimEdgeToLimit(ctx, cw, p.arc_size)].filter((e): e is Edge => e != null).sort((a, b) => r.measureLength(a) - r.measureLength(b))
+        if (!candidates.length) throw new Error('CenterArc does not intersect arc limit')
+        return arcMetadata(curveShape(ctx, candidates[0]!), local(ctx, center), p.radius)
+      }
+      return arcMetadata(curveShape(ctx, circularArc(ctx, center, p.radius, p.start_angle, p.arc_size)), local(ctx, center), p.radius)
+    },
     ThreePointArc(args, kwargs) { const p = pointArgs(args, kwargs); if (p.length !== 3) throw new Error('ThreePointArc requires three points'); return curveShape(ctx, r.makeThreePointArc(local(ctx, p[0]!), local(ctx, p[1]!), local(ctx, p[2]!))) },
     SagittaArc(args, kwargs) {
       const p = params(args, kwargs, ['start_point', 'end_point', 'sagitta', 'mode']); const a = tuple(p.start_point), b = tuple(p.end_point), d = unit(minus(b, a)), mid = times(plus(a, b), 0.5)
@@ -440,6 +455,15 @@ export function registerSketches(ctx: KernelContext): Record<string, KernelHandl
       const p = params(args, kwargs, ['start', 'length', 'angle', 'direction', 'length_mode', 'mode']); const start = tuple(p.start)
       if (p.angle == null && p.direction == null) throw new Error('PolarLine requires an angle or direction')
       let direction = p.direction ? unit(tuple(p.direction)) : [Math.cos(p.angle * rad), Math.sin(p.angle * rad), 0] as P
+      if (typeof p.length !== 'number') {
+        const wp = plane(ctx), worldStart = local(ctx, start)
+        const worldDir = unit(plus(plus(times(tuple(wp.xDir), direction[0]), times(tuple(wp.yDir), direction[1])), times(tuple(wp.zDir), direction[2])))
+        const probe = r.makeLine(worldStart, plus(worldStart, times(worldDir, 2000)))
+        const trimmed = trimEdgeToLimit(ctx, probe, p.length)
+        probe.delete()
+        if (!trimmed) throw new Error('PolarLine does not intersect length limit')
+        return curveShape(ctx, trimmed)
+      }
       const lengthMode = enumName(p.length_mode ?? 'DIAGONAL')
       const divisor = lengthMode === 'HORIZONTAL' ? Math.abs(direction[0]) : lengthMode === 'VERTICAL' ? Math.abs(direction[1]) : 1
       if (!divisor) throw new Error('PolarLine length mode is perpendicular to its direction')
@@ -448,8 +472,7 @@ export function registerSketches(ctx: KernelContext): Record<string, KernelHandl
     },
     Helix(args, kwargs) {
       const p = params(args, kwargs, ['pitch', 'height', 'radius', 'center', 'direction', 'cone_angle', 'lefthand', 'mode'], { center: [0, 0, 0], direction: [0, 0, 1], cone_angle: 0, lefthand: false })
-      if (p.cone_angle) throw new Error('Conical helices are not yet supported by the browser kernel')
-      return curveShape(ctx, r.makeHelix(positive(p.pitch, 'pitch'), positive(p.height, 'height'), positive(p.radius, 'radius'), tuple(p.center), tuple(p.direction), p.lefthand), 'Wire')
+      return curveShape(ctx, makeHelixWire(ctx, p.pitch, p.height, p.radius, p.center, p.direction, p.cone_angle, p.lefthand), 'Wire')
     },
     TangentArc(args, kwargs) {
       const points = pointArgs(args, kwargs); if (points.length !== 2) throw new Error('TangentArc requires two points')
@@ -490,69 +513,26 @@ export function registerSketches(ctx: KernelContext): Record<string, KernelHandl
       return curveShape(ctx, r.makeBezierCurve(points))
     },
     ConstrainedLines(args, kwargs) {
-      if (args.length !== 2) throw new Error('ConstrainedLines requires two tangency constraints')
-      if (args.some(v => Array.isArray(v) && isKernelShape(v[0]))) throw new Error('Qualified circle tangency constraints are not yet supported by the browser kernel')
-      if (kwargs.angle != null || kwargs.direction != null) throw new Error('Fixed-orientation constrained lines are not yet supported by the browser kernel')
-      const circle = (v: any): { center: P; radius: number } => {
-        const s = Array.isArray(v) && isKernelShape(v[0]) ? v[0] : v
-        if (!isKernelShape(s) || !(s.shape instanceof r.Edge) || s.shape.geomType !== 'CIRCLE') throw new Error('ConstrainedLines currently requires circular tangency targets')
-        const c = new ctx.oc.BRepAdaptor_Curve(s.shape.wrapped), circ = c.Circle(), center = circ.Location()
-        const result = { center: [center.X(), center.Y(), center.Z()] as P, radius: circ.Radius() }; center.delete(); circ.delete(); c.delete(); return result
-      }
-      const a = circle(args[0]), point = !isKernelShape(args[1]) && !(Array.isArray(args[1]) && isKernelShape(args[1][0]))
-      const b = point ? { center: tuple(args[1]), radius: 0 } : circle(args[1])
-      const delta = minus(b.center, a.center), d = norm(delta), u = unit(delta), perp = [-u[1], u[0], 0] as P
-      const edges: KernelShape[] = []
-      for (const sign of point ? [1] : [1, -1]) {
-        const h = (a.radius - sign * b.radius) / d
-        if (Math.abs(h) > 1) continue
-        for (const side of [-1, 1]) {
-          const n = plus(times(u, h), times(perp, side * Math.sqrt(1 - h * h)))
-          edges.push(curveShape(ctx, r.makeLine(plus(a.center, times(n, a.radius)), plus(b.center, times(n, sign * b.radius)))))
-        }
-      }
+      const { selector, mode: _mode, ...rest } = kwargs
+      const edges = makeConstrainedLines(ctx, args, rest)
       if (!edges.length) throw new Error('No constrained tangent lines exist')
-      const selected = kwargs.selector ? kwargs.selector(edges) : edges
+      const selected = selector ? selector(edges) : edges
       if (isKernelShape(selected)) return selected
       if (!Array.isArray(selected) || !selected.length || selected.some(s => !isKernelShape(s))) throw new Error('selector must return an edge or a non-empty collection of edges')
       return compound(ctx, selected.map(s => s.shape.clone()), 'Curve')
     },
     ConstrainedArcs(args, kwargs) {
-      if (kwargs.center_on != null) throw new Error('Center-locus constrained arcs are not yet supported by the browser kernel')
-      if (args.length !== 2 || !Array.isArray(args[0]) || !Array.isArray(args[1]) || typeof args[0][0] !== 'number' || typeof args[1][0] !== 'number') throw new Error('Browser ConstrainedArcs currently supports two point constraints and a radius')
-      const a = tuple(args[0]), b = tuple(args[1]), radius = positive(kwargs.radius, 'radius'), d = minus(b, a), half = norm(d) / 2
-      if (radius < half) throw new Error('Arc radius cannot reach both constraint points')
-      const u = unit(d), mid = times(plus(a, b), .5), height = Math.sqrt(radius ** 2 - half ** 2), perp = [-u[1], u[0], 0] as P
-      const results: KernelShape[] = [], sag = enumName(kwargs.sagitta ?? 'SHORT')
-      for (const side of [-1, 1]) {
-        const center = plus(mid, times(perp, side * height)), start = Math.atan2(a[1] - center[1], a[0] - center[0]) / rad
-        const end = Math.atan2(b[1] - center[1], b[0] - center[0]) / rad
-        let short = ((end - start + 540) % 360) - 180
-        for (const size of sag === 'BOTH' ? [short, short - Math.sign(short) * 360] : [sag === 'LONG' ? short - Math.sign(short) * 360 : short]) results.push(arcMetadata(curveShape(ctx, circularArc(ctx, center, radius, start, size)), local(ctx, center), radius))
-      }
-      const selected = kwargs.selector ? kwargs.selector(results) : results
+      const { selector, mode: _mode, ...rest } = kwargs
+      const results = makeConstrainedArcs(ctx, args, rest)
+      if (!results.length) throw new Error('No constrained tangent arcs exist')
+      const selected = selector ? selector(results) : results
       if (isKernelShape(selected)) return selected
       if (!Array.isArray(selected) || !selected.length || selected.some(s => !isKernelShape(s))) throw new Error('selector must return an edge or a non-empty collection of edges')
       return compound(ctx, selected.map(s => s.shape.clone()), 'Curve')
     },
     DoubleTangentArc(args, kwargs) {
-      const p = params(args, kwargs, ['pnt', 'tangent', 'other', 'keep', 'mode'], { keep: 'TOP' }); const start = tuple(p.pnt), tangent = unit(tuple(p.tangent)), target = edge(p.other, ctx)
-      if (!['TOP', 'BOTTOM'].includes(enumName(p.keep))) throw new Error('DoubleTangentArc keep must be TOP or BOTTOM')
-      if (target.geomType !== 'LINE') throw new Error('Browser DoubleTangentArc currently supports a straight target')
-      const a = tuple(target.startPoint), b = tuple(target.endPoint), d = unit(minus(b, a)), normal = [-d[1], d[0], 0] as P, perp = [-tangent[1], tangent[0], 0] as P
-      const solutions: { radius: number; end: P }[] = []
-      for (const side of [-1, 1]) for (const sign of [-1, 1]) {
-        const v = times(perp, side), denominator = dot(normal, v) - sign
-        if (Math.abs(denominator) < 1e-12) continue
-        const radius = -dot(normal, minus(start, a)) / denominator
-        if (radius <= 1e-8) continue
-        const center = plus(start, times(v, radius)), end = minus(center, times(normal, dot(normal, minus(center, a))))
-        if (dot(minus(end, a), d) < -1e-6 || dot(minus(end, b), d) > 1e-6) continue
-        if (!solutions.some(s => norm(minus(s.end, end)) < 1e-6)) solutions.push({ radius, end })
-      }
-      if (!solutions.length) throw new Error('No double tangent arc exists')
-      const chosen = enumName(p.keep) === 'BOTTOM' ? solutions.at(-1)! : solutions[0]!
-      return curveShape(ctx, r.makeTangentArc(start, tangent, chosen.end))
+      const p = params(args, kwargs, ['pnt', 'tangent', 'other', 'keep', 'mode'], { keep: 'TOP' })
+      return curveShape(ctx, solveDoubleTangentArc(ctx, p.pnt, p.tangent, p.other, p.keep))
     },
     Text(args, kwargs) {
       const p = params(args, kwargs, ['txt', 'font_size', 'font', 'font_path', 'font_style', 'text_align', 'align', 'path', 'position_on_path', 'single_line_width', 'rotation', 'mode'], { font: 'DejaVu Sans', font_style: 'REGULAR', text_align: ['CENTER', 'CENTER'] })

@@ -20,7 +20,7 @@ and `detect_primitives`, `import_svg_as_buildline_code`, and `export_to_pcbway`.
 | --- | --- | --- |
 | Solid primitives | Box, cylinder, cone, sphere, torus, wedge, sector angles, alignment and rotation | Independent analytic volume, area, bounds and validity tests |
 | Sketches and curves | Profiles, slots, glyph outlines, lines, arcs, interpolation, Bézier/B-splines and helices | Native BRep measurements and gallery comparisons |
-| Advanced curves | NACA airfoils, C1/C2 blends, circular tangent constraints, two-point constrained arcs, line tangency and IntersectingLine against finite straight edges | Dedicated modeling tests and snapshots |
+| Advanced curves | NACA airfoils, C1/C2 blends, general constrained lines/arcs (qualifiers, loci, 3-tangent Apollonius), conical helices, curved DoubleTangentArc, geometric arc/polar limits, and curved/surface IntersectingLine | Dedicated modeling tests and snapshots |
 | Modeling | Extrude, revolve, loft, sweep, fillet/chamfer, booleans, offset, trace, hulls, draft and sheet bends | Genuine WASM geometry, selections and volume assertions |
 | Plans | Ordered builders, captures, explicit operands, nested operations, locations and transforms | Plan regressions and 73 executable examples |
 | Values and topology | Vectors, axes, planes, locations, matrices, colors, bounds, topology selectors and ShapeList handles | Value algebra, selection, mutation and ownership tests |

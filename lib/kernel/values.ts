@@ -1,4 +1,5 @@
 import { Color as ThreeColor } from 'three'
+import { makeConstrainedArcs, makeConstrainedLines, makeHelixWire } from './constrained-curves'
 import { isKernelShape, shapeList, shapeValue, shapeKind, type KernelContext, type KernelHandler, type KernelShape } from './types'
 import { offsetShape2D } from './geometry'
 
@@ -660,7 +661,9 @@ export function registerValues(ctx: KernelContext): Record<string, KernelHandler
     'Edge.make_spline_approx': (a, k) => shapeValue(r.makeBSplineApproximation(param(a, k, 0, 'points').map(vectorTuple), { tolerance: k.tol ?? 1e-3, degMin: k.min_deg, degMax: k.max_deg }), 'Edge'),
     'Edge.make_three_point_arc': (a, k) => shapeValue(r.makeThreePointArc(vectorTuple(param(a, k, 0, 'point1')), vectorTuple(param(a, k, 1, 'point2')), vectorTuple(param(a, k, 2, 'point3'))), 'Edge'),
     'Edge.make_tangent_arc': (a, k) => shapeValue(r.makeTangentArc(vectorTuple(param(a, k, 0, 'start')), vectorTuple(param(a, k, 1, 'tangent')), vectorTuple(param(a, k, 2, 'end'))), 'Edge'),
-    'Edge.make_helix': (a, k) => shapeValue(r.makeHelix(param(a, k, 0, 'pitch'), param(a, k, 1, 'height'), param(a, k, 2, 'radius'), vectorTuple(param(a, k, 3, 'center', [0, 0, 0])), vectorTuple(param(a, k, 4, 'normal', [0, 0, 1])), param(a, k, 6, 'lefthand', false)), 'Wire'),
+    'Edge.make_helix': (a, k) => shapeValue(makeHelixWire(ctx, param(a, k, 0, 'pitch'), param(a, k, 1, 'height'), param(a, k, 2, 'radius'), param(a, k, 3, 'center', [0, 0, 0]), param(a, k, 4, 'normal', [0, 0, 1]), param(a, k, 5, 'angle', 0), param(a, k, 6, 'lefthand', false)), 'Wire'),
+    'Edge.make_constrained_lines': (a, k) => makeConstrainedLines(ctx, a, k),
+    'Edge.make_constrained_arcs': (a, k) => makeConstrainedArcs(ctx, a, k),
     'Wire.make_wire': (a, k) => shapeValue(r.assembleWire(shapeList(param(a, k, 0, 'edges')).map(value => value.shape as any)), 'Wire'),
     'Wire.combine': (a, k) => [shapeValue(r.assembleWire(shapeList(param(a, k, 0, 'wires')).flatMap(value => value.shape instanceof r.Edge ? [value.shape] : value.shape.edges)), 'Wire')],
     'Wire.make_polygon': (a, k) => { const points = param(a, k, 0, 'vertices').map(vectorTuple), close = param(a, k, 1, 'close', true); const edges = points.slice(1).map((point: Tuple, i: number) => r.makeLine(points[i], point)); if (close && vector(points[0]).sub(points.at(-1)).length > EPS) edges.push(r.makeLine(points.at(-1), points[0])); return shapeValue(r.assembleWire(edges), 'Wire') },

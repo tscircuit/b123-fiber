@@ -111,11 +111,13 @@ describe('browser OpenCascade sketches', () => {
     expect((threeD.shape as any).endPoint.toTuple().map((v: number) => Math.round(v))).toEqual([3, 3, 3])
   })
 
-  test('IntersectingLine rejects parallel, finite misses and unsupported curve/surface targets', () => {
+  test('IntersectingLine rejects parallel, finite misses and skew targets while supporting curves and surfaces', () => {
     expect(() => shape('IntersectingLine', [[0, 0], [1, 0], shape('Line', [[0, 1], [5, 1]])])).toThrow(/No intersections/)
     expect(() => shape('IntersectingLine', [[0, 0], [1, 0], shape('Line', [[5, 1], [5, 2]])])).toThrow(/No intersections/)
     expect(() => shape('IntersectingLine', [[0, 0], [1, 0], shape('Line', [[5, -1, 1], [5, 1, 1]])])).toThrow(/same plane/)
-    expect(() => shape('IntersectingLine', [[0, 0], [1, 0], shape('CenterArc', [[5, 0], 2, 0, 360])])).toThrow(/curved intersections/)
-    expect(() => shape('IntersectingLine', [[0, 0], [1, 0], shape('Rectangle', [10, 10])])).toThrow(/surface intersections/)
+    const curved = shape('IntersectingLine', [[0, 0], [1, 0], shape('CenterArc', [[5, 0], 2, 0, 360])])
+    expect(kernel.context.replicad.measureLength(curved.shape)).toBeCloseTo(3, 5)
+    const surface = shape('IntersectingLine', [[0, 0], [1, 0], shape('Rectangle', [10, 10])])
+    expect(kernel.context.replicad.measureLength(surface.shape)).toBeCloseTo(5, 5)
   })
 })
