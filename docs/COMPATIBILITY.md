@@ -12,9 +12,9 @@ raise explicit errors; saved gallery meshes are never substituted for execution.
 Builders execute through JSX plans; constructing a builder handle does not enter
 a context manager.
 
-The checked runtime report recognizes **197 of 203 root entries**. Six are
+The checked runtime report recognizes **199 of 203 root entries**. Four are
 unavailable: the `RotationLike` and `VectorLike` type aliases, abstract `Export2D`,
-and `detect_primitives`, `import_svg_as_buildline_code`, and `export_to_pcbway`.
+and `export_to_pcbway`.
 
 | Area | Implemented behavior | Evidence |
 | --- | --- | --- |

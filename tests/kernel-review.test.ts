@@ -110,8 +110,11 @@ test('disjoint intersections and fully removed geometry produce an empty scene',
 test('compatibility inventory distinguishes declarations from callable support', () => {
   const inventory = kernel.inventory()
   expect(inventory.exports).toHaveLength(203)
+  expect(inventory.supported).toHaveLength(199)
   expect(inventory.declarative).toContain('BuildPart')
   expect(inventory.callable).toContain('Box')
+  expect(inventory.callable).toContain('detect_primitives')
+  expect(inventory.callable).toContain('import_svg_as_buildline_code')
   expect(inventory.partial).toContain('Box')
   expect(inventory.compatibility).toMatch(/partially implemented/)
 })

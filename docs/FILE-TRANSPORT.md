@@ -88,11 +88,14 @@ See [architecture](../ARCHITECTURE.md) and [compatibility](COMPATIBILITY.md).
 
 STEP and BREP use OpenCascade's actual readers and writers inside WASM. STEP
 exports preserve part names and colors. STL imports sew the native triangular
-faces into a shell or solid. Tessellated STL input retains its faceted geometry;
-recovering analytic primitives from those triangles is not implemented.
+faces into a shell or solid. Tessellated STL input retains its faceted geometry
+on import; `detect_primitives` reconstructs approximate analytic plane, cylinder,
+and sphere faces from triangulated meshes along with build123d code expressions.
 
 SVG imports support lines, polylines, polygons, rectangles, circles, ellipses and
-all standard path commands, including native Bézier and elliptical curves.
+all standard path commands, including native Bézier and elliptical curves, and
+`import_svg_as_buildline_code` translates SVG paths and basic shapes into
+`BuildLine` curve statements.
 Nested closed subpaths preserve holes with `evenodd` and `nonzero` fill rules.
 Intersecting subpaths require boolean simplification first. Text, external
 references (`use`), images, foreign objects, and sheared matrix transforms

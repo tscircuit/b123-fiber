@@ -287,6 +287,15 @@ export function getProperty(target: any, name: string, ctx: KernelContext): any 
         const adaptor: any = shape._geomAdaptor(), method = { CIRCLE: 'Circle', CYLINDER: 'Cylinder', SPHERE: 'Sphere', TORUS: 'Torus' }[shapeGeomType(target) as 'CIRCLE']
         try { const surface = adaptor[method](); try { return surface.Radius ? surface.Radius() : surface.MajorRadius() } finally { surface.delete() } } finally { adaptor.delete() }
       }
+      case 'axis_of_rotation': {
+        const geom = shapeGeomType(target)
+        if (!['CYLINDER', 'CONE', 'TORUS'].includes(geom)) return null
+        const adaptor: any = shape._geomAdaptor(), method = { CYLINDER: 'Cylinder', CONE: 'Cone', TORUS: 'Torus' }[geom as 'CYLINDER']
+        try {
+          const surface = adaptor[method](), ax = surface.Axis(), loc = ax.Location(), dir = ax.Direction()
+          try { return new KernelAxis([loc.X(), loc.Y(), loc.Z()], [dir.X(), dir.Y(), dir.Z()]) } finally { dir.delete(); loc.delete(); ax.delete(); surface.delete() }
+        } finally { adaptor.delete() }
+      }
       case 'material': return (target as any).material ?? null
       default: if (name in target) return (target as any)[name]
     }
@@ -668,6 +677,41 @@ export function registerValues(ctx: KernelContext): Record<string, KernelHandler
     'Wire.make_ellipse': (a, k) => shapeValue(r.assembleWire([handlers['Edge.make_ellipse'](a, k, ctx).shape]), 'Wire'),
     'Face.make_face': (a, k) => shapeValue(r.makeFace(wrappedShape(param(a, k, 0, 'outer_wire')).shape as any, shapeList(param(a, k, 1, 'inner_wires', [])).map(value => value.shape as any)), 'Face'),
     'Face.make_rect': (a, k) => { const width = param(a, k, 0, 'width'), height = param(a, k, 1, 'height'), plane = param(a, k, 2, 'plane', new KernelPlane()); return shapeValue((r.drawRectangle(width, height).sketchOnPlane(replicadPlane(plane, ctx)) as any).face(), 'Face') },
+    'Face.extrude': (a, k) => {
+      const obj = wrappedShape(param(a, k, 0, 'obj')), vec = new ctx.oc.gp_Vec(...vectorTuple(param(a, k, 1, 'direction')))
+      const prism = new ctx.oc.BRepPrimAPI_MakePrism(obj.shape.wrapped, vec, false, true)
+      try {
+        const built = r.cast(prism.Shape())
+        if (shapeKind(built) === 'Face') return shapeValue(built, 'Face')
+        const faces = built.faces
+        if (!faces.length) throw new Error('Face.extrude did not produce a face')
+        return faces.length === 1 ? shapeValue(faces[0], 'Face') : shapeValue(built, shapeKind(built))
+      } finally { prism.delete(); vec.delete() }
+    },
+    'Face.sew_faces': (a, k) => {
+      const inputFaces = shapeList(param(a, k, 0, 'faces'))
+      if (!inputFaces.length) return []
+      const sewing = new ctx.oc.BRepBuilderAPI_Sewing(1e-6, true, true, true, false)
+      try {
+        for (const item of inputFaces) sewing.Add(item.shape.wrapped)
+        sewing.Perform()
+        const sewed = sewing.SewedShape()
+        if (sewed.IsNull()) return []
+        if (shapeKind({ wrapped: sewed } as any) !== 'Compound') {
+          const cast = r.cast(sewed), faces = cast instanceof r.Face ? [cast] : cast.faces
+          return faces.length ? [kernelShapeList(faces.map((f: any) => shapeValue(f, 'Face')))] : []
+        }
+        const groups: KernelShape[][] = [], it = new ctx.oc.TopoDS_Iterator(sewed, true, true)
+        try {
+          while (it.More()) {
+            const sub = r.cast(it.Value()), faces = sub instanceof r.Face ? [sub] : sub.faces
+            if (faces.length) groups.push(kernelShapeList(faces.map((f: any) => shapeValue(f, 'Face'))))
+            it.Next()
+          }
+        } finally { it.delete() }
+        return groups
+      } finally { sewing.delete() }
+    },
     'Solid.make_box': (a, k) => { const plane = param(a, k, 3, 'plane', new KernelPlane()); return applyLocation(shapeValue(r.makeBox([0, 0, 0], [param(a, k, 0, 'length'), param(a, k, 1, 'width'), param(a, k, 2, 'height')]), 'Solid'), plane.location, ctx) },
     'Solid.make_cylinder': (a, k) => { const plane = param(a, k, 2, 'plane', new KernelPlane()); return applyLocation(ctx.invoke('Cylinder', [], { radius: param(a, k, 0, 'radius'), height: param(a, k, 1, 'height'), arc_size: param(a, k, 3, 'angle', 360), align: null }), plane.location, ctx) },
     'Solid.make_sphere': (a, k) => { const plane = param(a, k, 1, 'plane', new KernelPlane()); return applyLocation(ctx.invoke('Sphere', [], { radius: param(a, k, 0, 'radius'), arc_size1: param(a, k, 2, 'angle1', -90), arc_size2: param(a, k, 3, 'angle2', 90), arc_size3: param(a, k, 4, 'angle3', 360), align: null }), plane.location, ctx) },

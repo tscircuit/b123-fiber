@@ -2,6 +2,7 @@ import { zipSync, unzipSync, strToU8, strFromU8 } from 'fflate'
 import { Color as ThreeColor } from 'three'
 import { base64Bytes, bytesBase64, fileBlob, fileName, type NativeBinaryInput, type NativeFile, type NativeFileFormat, type NativeFileOptions, type NativeFileValue, type NativeImportOptions, type NativeExportOptions } from '../files'
 import type { Build123dPlan } from '../types'
+import { detectPrimitives, importSvgAsBuildlineCode } from './primitives'
 import { isKernelShape, shapeList, shapeValue, type KernelContext, type KernelHandler, type KernelShape } from './types'
 
 const MAX_FILE_SIZE = 32 * 1024 * 1024
@@ -144,6 +145,10 @@ export class KernelFileStore {
     if (typeof input !== 'string') return bytes(input)
     return this.context.oc.FS.readFile(this.path(input)).slice()
   }
+  exists(name: string): boolean {
+    const full = this.path(name), file = full.slice(this.root.length + 1)
+    try { return this.context.oc.FS.readdir(this.root).includes(file) } catch { return false }
+  }
   write(output: unknown, content: Uint8Array | string): void {
     if (output instanceof BrowserStream) { output.write(output.kind === 'StringIO' ? typeof content === 'string' ? content : decoder.decode(content) : bytes(content)); return }
     if (typeof output !== 'string') throw new TypeError('Expected a virtual file path or BytesIO/StringIO')
@@ -259,6 +264,8 @@ export function registerFileHandlers(context: KernelContext, store = fileStore(c
     ExportSVG: (args, kwargs) => new VectorExporter('svg', store, kwargs),
     ExportDXF: (args, kwargs) => new VectorExporter('dxf', store, kwargs),
     Mesher: (args, kwargs) => new BrowserMesher(store, args[0] ?? kwargs.unit ?? 'Unit.MM'),
+    detect_primitives: (args, kwargs) => detectPrimitives(args, kwargs, context),
+    import_svg_as_buildline_code: (args, kwargs) => importSvgAsBuildlineCode(args, kwargs, store),
   }
   for (const format of ['step', 'stl', 'brep', 'svg', 'dxf'] as const) handlers[`import_${format}`] = (args, kwargs) => store.import(format, args[0] ?? kwargs.file_name ?? kwargs.file_path ?? kwargs.svg_file ?? kwargs.dxf_file, kwargs)
   for (const format of ['step', 'stl', 'brep', 'gltf', 'obj'] as const) handlers[`export_${format}`] = (args, kwargs) => {
