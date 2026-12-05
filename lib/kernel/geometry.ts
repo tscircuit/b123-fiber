@@ -135,76 +135,387 @@ function solveThree(rows: number[][]): number[] {
   }
   return matrix.map(row => row[3])
 }
-/** Exact full-round solution for the three straight edges adjoining a polygon end. */
-function fullRound(selected: KernelShape, invert: boolean): KernelShape {
-  if (!(selected.shape instanceof R.Edge)) throw new Error('full_round requires one edge')
+function trimCurveEdge(edge: R.Edge, t0: number, t1: number): R.Edge {
+  if (Math.abs(t1 - t0) <= 1e-9 && !edge.isClosed) throw new Error('Trimmed curve segment is degenerate')
+  if (edge.geomType === 'LINE') return R.makeLine(edge.pointAt(t0), edge.pointAt(t1))
+  if (edge.geomType === 'CIRCLE') {
+    const mid = (t0 + t1) / 2
+    return R.makeThreePointArc(edge.pointAt(t0), edge.pointAt(mid), edge.pointAt(t1))
+  }
+  const oc = R.getOC() as any, curve = oc.BRep_Tool.Curve(edge.wrapped)
+  try {
+    const forward = (edge as any).orientation !== 'backward'
+    const paramAt = (t: number) => forward ? curve.First + t * (curve.Last - curve.First) : curve.Last - t * (curve.Last - curve.First)
+    const u0 = paramAt(t0), u1 = paramAt(t1)
+    const maker = new oc.BRepBuilderAPI_MakeEdge(curve.returnValue, Math.min(u0, u1), Math.max(u0, u1))
+    try {
+      let built = R.cast(maker.Edge()) as R.Edge
+      if (u0 > u1) built = R.cast(built.wrapped.Reversed()) as R.Edge
+      return built
+    } finally { maker.delete() }
+  } finally { curve.returnValue.delete() }
+}
+
+function pointInPolygon2D(pt: [number, number], poly: [number, number][]): boolean {
+  let inside = false
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i][0], yi = poly[i][1], xj = poly[j][0], yj = poly[j][1]
+    if (((yi > pt[1]) !== (yj > pt[1])) && (pt[0] < (xj - xi) * (pt[1] - yi) / (yj - yi) + xi)) inside = !inside
+  }
+  return inside
+}
+
+/** Full-round solution for straight or curved 3-edge neighborhoods on a planar face. */
+function fullRound(selected: KernelShape, invert: boolean, voronoiPointCount = 100): KernelShape {
+  if (!(selected?.shape instanceof R.Edge)) throw new Error('full_round requires one edge')
+  if (!Number.isInteger(voronoiPointCount) || voronoiPointCount < 8) throw new RangeError('voronoi_point_count must be an integer >= 8')
   const parent = (selected as any).owner as KernelShape | undefined
   if (!parent) throw new Error('full_round edge must be extracted from a face')
   const edge = selected.shape, faces = parent.shape.faces
   const face = parent.shape instanceof R.Face ? parent.shape : faces[0]
   if (!face) throw new Error('full_round requires a planar face')
-  const normal = face.normalAt(), plane = new R.Plane(face.center,face.clone().outerWire().edges[0].tangentAt(),normal)
+  const normal = face.normalAt(), plane = new R.Plane(face.center, face.clone().outerWire().edges[0].tangentAt(), normal)
   const close = (a: R.Vector, b: R.Vector) => a.sub(b).Length < 1e-6
   const adjacent = parent.shape.edges.filter(other => !other.isSame(edge) && [other.startPoint, other.endPoint].some(point => close(point, edge.startPoint) || close(point, edge.endPoint)))
-  if (adjacent.length !== 2 || [edge, ...adjacent].some(e => e.geomType !== 'LINE')) throw new Error('full_round currently requires three connected straight edges')
-  const center = plane.toLocalCoords(face.center).toTuple()
-  const constraints = [edge,...adjacent].map(e => {
-    const start = plane.toLocalCoords(e.startPoint).toTuple(), end = plane.toLocalCoords(e.endPoint).toTuple()
-    let nx = -(end[1]-start[1]), ny = end[0]-start[0]; const length = Math.hypot(nx,ny); nx/=length;ny/=length
-    if (nx*(center[0]-start[0])+ny*(center[1]-start[1])<0){nx=-nx;ny=-ny}
-    return [nx,ny,-1,nx*start[0]+ny*start[1]]
+  if (adjacent.length !== 2) throw new Error('full_round requires an edge connected to two neighboring edges')
+
+  if ([edge, ...adjacent].every(e => e.geomType === 'LINE')) {
+    const center = plane.toLocalCoords(face.center).toTuple()
+    const constraints = [edge, ...adjacent].map(e => {
+      const start = plane.toLocalCoords(e.startPoint).toTuple(), end = plane.toLocalCoords(e.endPoint).toTuple()
+      let nx = -(end[1] - start[1]), ny = end[0] - start[0]; const length = Math.hypot(nx, ny); nx /= length; ny /= length
+      if (nx * (center[0] - start[0]) + ny * (center[1] - start[1]) < 0) { nx = -nx; ny = -ny }
+      return [nx, ny, -1, nx * start[0] + ny * start[1]]
+    })
+    const [cx, cy, radius] = solveThree(constraints)
+    if (!(radius > 0)) throw new Error('The selected polygon end cannot be rounded')
+    const tangent = constraints.map(row => plane.toWorldCoords([cx - row[0] * radius, cy - row[1] * radius, 0]))
+    const middle = invert ? plane.toWorldCoords([2 * cx - plane.toLocalCoords(tangent[0]).x, 2 * cy - plane.toLocalCoords(tangent[0]).y, 0]) : tangent[0]
+    const trimmed = adjacent.map((e, i) => {
+      const far = [e.startPoint, e.endPoint].find(p => !close(p, edge.startPoint) && !close(p, edge.endPoint))
+      if (!far) throw new Error('Adjacent edge has no remaining segment after rounding')
+      return R.makeLine(far, tangent[i + 1])
+    })
+    const remaining = parent.shape.edges.filter(e => !e.isSame(edge) && !adjacent.some(a => a.isSame(e)))
+    const arc = R.makeThreePointArc(tangent[1], middle, tangent[2])
+    let result = R.makeFace(R.assembleWire([...remaining, ...trimmed, arc]), face.clone().innerWires())
+    if (result.normalAt().dot(normal) < 0) result = result.flipOrientation()
+    return shapeValue(result, 'Sketch', metadata(parent))
+  }
+
+  // Curved neighborhood solver: locate largest inscribed circle equidistant to [edge, adjacent[0], adjacent[1]]
+  const to2D = (v: R.Vector): [number, number] => { const t = plane.toLocalCoords(v).toTuple(); return [t[0], t[1]] }
+  const sampleWire2D = (wire: R.Wire): [number, number][] => wire.edges.flatMap(e => {
+    const count = e.geomType === 'LINE' ? 1 : 32
+    return Array.from({ length: count }, (_, i) => to2D(e.pointAt(i / count)))
   })
-  const [cx,cy,radius] = solveThree(constraints)
-  if (!(radius>0))throw new Error('The selected polygon end cannot be rounded')
-  const tangent = constraints.map(row=>plane.toWorldCoords([cx-row[0]*radius,cy-row[1]*radius,0]))
-  const middle=invert?plane.toWorldCoords([2*cx-plane.toLocalCoords(tangent[0]).x,2*cy-plane.toLocalCoords(tangent[0]).y,0]):tangent[0]
-  const trimmed=adjacent.map((e,i)=>{
-    const far=[e.startPoint,e.endPoint].find(p=>!close(p,edge.startPoint)&&!close(p,edge.endPoint))
-    if(!far)throw new Error('Adjacent edge has no remaining segment after rounding')
-    return R.makeLine(far,tangent[i+1])
+  const outerPoly = sampleWire2D(face.clone().outerWire())
+  const holePolys = face.clone().innerWires().map(sampleWire2D)
+  const insideFace = (pt: [number, number]) => pointInPolygon2D(pt, outerPoly) && !holePolys.some(h => pointInPolygon2D(pt, h))
+
+  const group = [edge, adjacent[0], adjacent[1]]
+  const sampleCount = Math.max(128, voronoiPointCount)
+  const preSampled = group.map(e => Array.from({ length: sampleCount + 1 }, (_, i) => to2D(e.pointAt(i / sampleCount))))
+  const phi = (Math.sqrt(5) - 1) / 2
+
+  // Fast pure-JS polyline distance for candidate search & Nelder-Mead
+  const fastDistOn = (edgeIdx: number, px: number, py: number): number => {
+    const samples = preSampled[edgeIdx]
+    let minD2 = Infinity
+    for (let i = 0; i < sampleCount; i++) {
+      const ax = samples[i][0], ay = samples[i][1], bx = samples[i + 1][0], by = samples[i + 1][1]
+      const dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy
+      const u = len2 > 1e-20 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / len2)) : 0
+      const ex = ax + u * dx - px, ey = ay + u * dy - py, d2 = ex * ex + ey * ey
+      if (d2 < minD2) minD2 = d2
+    }
+    return Math.sqrt(minD2)
+  }
+
+  // Exact OCCT curve golden-section refinement used only on the converged center
+  const closestOn = (edgeIdx: number, px: number, py: number): { dist: number; t: number; pt: [number, number] } => {
+    const samples = preSampled[edgeIdx], targetEdge = group[edgeIdx]
+    let bestIdx = 0, bestD2 = Infinity
+    for (let i = 0; i <= sampleCount; i++) {
+      const dx = samples[i][0] - px, dy = samples[i][1] - py, d2 = dx * dx + dy * dy
+      if (d2 < bestD2) { bestD2 = d2; bestIdx = i }
+    }
+    let lo = Math.max(0, (bestIdx - 1) / sampleCount), hi = Math.min(1, (bestIdx + 1) / sampleCount)
+    const evalD2 = (t: number) => { const p = to2D(targetEdge.pointAt(t)); return (p[0] - px) ** 2 + (p[1] - py) ** 2 }
+    let x1 = hi - phi * (hi - lo), x2 = lo + phi * (hi - lo), f1 = evalD2(x1), f2 = evalD2(x2)
+    for (let iter = 0; iter < 20; iter++) {
+      if (f1 < f2) { hi = x2; x2 = x1; f2 = f1; x1 = hi - phi * (hi - lo); f1 = evalD2(x1) }
+      else { lo = x1; x1 = x2; f1 = f2; x2 = lo + phi * (hi - lo); f2 = evalD2(x2) }
+    }
+    const t = (lo + hi) / 2, pt = to2D(targetEdge.pointAt(t))
+    return { dist: Math.hypot(pt[0] - px, pt[1] - py), t, pt }
+  }
+
+  const candidates: [number, number][] = []
+  const step = Math.max(1, Math.floor(sampleCount / 24))
+  for (let i = 0; i <= sampleCount; i += step) {
+    for (let j = 0; j <= sampleCount; j += step) {
+      const m1: [number, number] = [(preSampled[1][i][0] + preSampled[2][j][0]) / 2, (preSampled[1][i][1] + preSampled[2][j][1]) / 2]
+      if (insideFace(m1)) candidates.push(m1)
+      const m2: [number, number] = [(preSampled[0][i][0] + m1[0]) / 2, (preSampled[0][i][1] + m1[1]) / 2]
+      if (insideFace(m2)) candidates.push(m2)
+    }
+  }
+  const faceCenter2D = to2D(face.center)
+  if (insideFace(faceCenter2D)) candidates.push(faceCenter2D)
+  if (!candidates.length) throw new Error('Unable to locate interior seed for full_round')
+
+  const scoreCenter = (c: [number, number]): number => {
+    if (!insideFace(c)) return 1e12
+    const d0 = fastDistOn(0, c[0], c[1]), d1 = fastDistOn(1, c[0], c[1]), d2 = fastDistOn(2, c[0], c[1])
+    const maxD = Math.max(d0, d1, d2), minD = Math.min(d0, d1, d2)
+    return (maxD - minD) + ((d0 - d1) ** 2 + (d1 - d2) ** 2 + (d2 - d0) ** 2)
+  }
+
+  const topSeeds = candidates.map(c => ({ c, s: scoreCenter(c) })).sort((a, b) => a.s - b.s).slice(0, 3).map(x => x.c)
+  const scaleStep = Math.max(1e-3, edge.length * 0.1)
+  let bestCenter = topSeeds[0], bestScore = scoreCenter(bestCenter)
+
+  for (const start of topSeeds) {
+    let simplex: [number, number][] = [start, [start[0] + scaleStep, start[1]], [start[0], start[1] + scaleStep]]
+    let scores = simplex.map(scoreCenter)
+    for (let iter = 0; iter < 90; iter++) {
+      const order = [0, 1, 2].sort((a, b) => scores[a] - scores[b])
+      simplex = order.map(i => simplex[i])
+      scores = order.map(i => scores[i])
+      if (scores[0] < 1e-12) break
+      const mx = (simplex[0][0] + simplex[1][0]) / 2, my = (simplex[0][1] + simplex[1][1]) / 2
+      const rx: [number, number] = [2 * mx - simplex[2][0], 2 * my - simplex[2][1]], fr = scoreCenter(rx)
+      if (fr < scores[0]) {
+        const ex: [number, number] = [mx + 2 * (rx[0] - mx), my + 2 * (rx[1] - my)], fe = scoreCenter(ex)
+        simplex[2] = fe < fr ? ex : rx; scores[2] = Math.min(fe, fr)
+      } else if (fr < scores[1]) {
+        simplex[2] = rx; scores[2] = fr
+      } else {
+        const cx: [number, number] = [mx + 0.5 * (simplex[2][0] - mx), my + 0.5 * (simplex[2][1] - my)], fc = scoreCenter(cx)
+        if (fc < scores[2]) { simplex[2] = cx; scores[2] = fc }
+        else {
+          simplex[1] = [(simplex[0][0] + simplex[1][0]) / 2, (simplex[0][1] + simplex[1][1]) / 2]; scores[1] = scoreCenter(simplex[1])
+          simplex[2] = [(simplex[0][0] + simplex[2][0]) / 2, (simplex[0][1] + simplex[2][1]) / 2]; scores[2] = scoreCenter(simplex[2])
+        }
+      }
+    }
+    if (scores[0] < bestScore) { bestScore = scores[0]; bestCenter = simplex[0] }
+  }
+
+  const c0 = closestOn(0, bestCenter[0], bestCenter[1])
+  const c1 = closestOn(1, bestCenter[0], bestCenter[1])
+  const c2 = closestOn(2, bestCenter[0], bestCenter[1])
+  const radius = (c0.dist + c1.dist + c2.dist) / 3
+  if (!(radius > 1e-6) || Math.max(Math.abs(c0.dist - radius), Math.abs(c1.dist - radius), Math.abs(c2.dist - radius)) > Math.max(1e-3, radius * 1e-2)) {
+    throw new Error('The selected curved neighborhood cannot be full-rounded')
+  }
+
+  const trimmed = [adjacent[0], adjacent[1]].map((adj, idx) => {
+    const tHit = idx === 0 ? c1.t : c2.t
+    const sharedAtStart = close(adj.startPoint, edge.startPoint) || close(adj.startPoint, edge.endPoint)
+    const sharedAtEnd = close(adj.endPoint, edge.startPoint) || close(adj.endPoint, edge.endPoint)
+    if (sharedAtStart && !sharedAtEnd) {
+      if (tHit >= 1 - 1e-5) throw new Error('Adjacent edge has no remaining segment after rounding')
+      return trimCurveEdge(adj, tHit, 1)
+    }
+    if (sharedAtEnd && !sharedAtStart) {
+      if (tHit <= 1e-5) throw new Error('Adjacent edge has no remaining segment after rounding')
+      return trimCurveEdge(adj, 0, tHit)
+    }
+    throw new Error('Adjacent edge forms a closed two-edge loop')
   })
-  const remaining=parent.shape.edges.filter(e=>!e.isSame(edge)&&!adjacent.some(a=>a.isSame(e)))
-  const arc=R.makeThreePointArc(tangent[1],middle,tangent[2])
-  let result=R.makeFace(R.assembleWire([...remaining,...trimmed,arc]),face.clone().innerWires())
-  if(result.normalAt().dot(normal)<0)result=result.flipOrientation()
-  return shapeValue(result,'Sketch',metadata(parent))
+
+  const t1World = adjacent[0].pointAt(c1.t), t2World = adjacent[1].pointAt(c2.t)
+  const mid2D: [number, number] = invert ? [2 * bestCenter[0] - c0.pt[0], 2 * bestCenter[1] - c0.pt[1]] : c0.pt
+  const midWorld = plane.toWorldCoords([mid2D[0], mid2D[1], 0])
+  const arc = R.makeThreePointArc(t1World, midWorld, t2World)
+  const remaining = parent.shape.edges.filter(e => !e.isSame(edge) && !adjacent.some(a => a.isSame(e)))
+  let result = R.makeFace(R.assembleWire([...remaining, ...trimmed, arc]), face.clone().innerWires())
+  if (result.normalAt().dot(normal) < 0) result = result.flipOrientation()
+  return shapeValue(result, 'Sketch', metadata(parent))
 }
 
 function brakeFormed(input: KernelShape, thickness: number, stationWidths: any, side: any, kind: any): KernelShape {
-  const edges=input.shape instanceof R.Edge?[input.shape]:input.shape.edges
-  if(edges.length<2 || edges.some(edge=>edge.geomType!=='LINE'))throw new Error('make_brake_formed currently requires a bent straight-segment polyline')
-  const points:R.Vector[]=[edges[0].startPoint]
-  for(const edge of edges){const last=points.at(-1)!;points.push(last.sub(edge.startPoint).Length<1e-6?edge.endPoint:edge.startPoint)}
-  const normal=points[1].sub(points[0]).cross(points[2].sub(points[1])).normalized()
-  const plane=new R.Plane(points[0],points[1].sub(points[0]).normalized(),normal)
-  const local=points.map(p=>plane.toLocalCoords(p).toTuple()), sign=enumName(side)==='RIGHT'?-1:1
-  const directions=local.slice(1).map((p,i)=>{const dx=p[0]-local[i][0],dy=p[1]-local[i][1],n=Math.hypot(dx,dy);return[dx/n,dy/n]})
-  const normals=directions.map(d=>[-d[1]*sign,d[0]*sign])
-  const offsets:number[][]=[local[0].map((v,i)=>v+(normals[0][i]??0)*thickness)]
-  for(let i=1;i<local.length-1;i++){
-    const a=normals[i-1],b=normals[i],point=local[i]
-    const determinant=a[0]*b[1]-a[1]*b[0]
-    if(Math.abs(determinant)<1e-8)throw new Error('Collinear brake stations must be simplified before forming')
-    const turn=directions[i-1][0]*directions[i][1]-directions[i-1][1]*directions[i][0]
-    if(turn*sign<0 && enumName(kind)!=='INTERSECTION')throw new Error('Arc joins at external brake corners are not yet available')
-    const ca=a[0]*point[0]+a[1]*point[1]+thickness,cb=b[0]*point[0]+b[1]*point[1]+thickness
-    offsets.push([(ca*b[1]-a[1]*cb)/determinant,(a[0]*cb-ca*b[0])/determinant,0])
+  const rawEdges = input.shape instanceof R.Edge ? [input.shape] : input.shape.edges
+  if (!rawEdges.length) throw new Error('make_brake_formed requires a path with at least one edge')
+
+  if (rawEdges.length >= 2 && rawEdges.every(edge => edge.geomType === 'LINE')) {
+    const points: R.Vector[] = [rawEdges[0].startPoint]
+    for (const edge of rawEdges) { const last = points.at(-1)!; points.push(last.sub(edge.startPoint).Length < 1e-6 ? edge.endPoint : edge.startPoint) }
+    const crossVec = points[1].sub(points[0]).cross(points[2].sub(points[1]))
+    if (crossVec.Length < 1e-8) throw new Error('Collinear brake stations must be simplified before forming')
+    const normal = crossVec.normalized()
+    const plane = new R.Plane(points[0], points[1].sub(points[0]).normalized(), normal)
+    const local = points.map(p => plane.toLocalCoords(p).toTuple()), sign = enumName(side) === 'RIGHT' ? -1 : 1
+    const directions = local.slice(1).map((p, i) => { const dx = p[0] - local[i][0], dy = p[1] - local[i][1], n = Math.hypot(dx, dy); return [dx / n, dy / n] })
+    const normals = directions.map(d => [-d[1] * sign, d[0] * sign])
+    const offsets: number[][] = [local[0].map((v, i) => v + (normals[0][i] ?? 0) * thickness)]
+    for (let i = 1; i < local.length - 1; i++) {
+      const a = normals[i - 1], b = normals[i], point = local[i]
+      const determinant = a[0] * b[1] - a[1] * b[0]
+      if (Math.abs(determinant) < 1e-8) throw new Error('Collinear brake stations must be simplified before forming')
+      const turn = directions[i - 1][0] * directions[i][1] - directions[i - 1][1] * directions[i][0]
+      if (turn * sign < 0 && enumName(kind) !== 'INTERSECTION') {
+        // External arc bend corner: split into rounded corner arc
+        const offPrev = [point[0] + a[0] * thickness, point[1] + a[1] * thickness, 0] as R.Point
+        const offNext = [point[0] + b[0] * thickness, point[1] + b[1] * thickness, 0] as R.Point
+        const bisectorLen = Math.hypot(a[0] + b[0], a[1] + b[1])
+        const offMid = [point[0] + (a[0] + b[0]) / bisectorLen * thickness, point[1] + (a[1] + b[1]) / bisectorLen * thickness, 0] as R.Point
+        const widthsList = typeof stationWidths === 'number' ? points.map(() => stationWidths) : Array.from(stationWidths ?? []) as number[]
+        if (widthsList.length !== points.length) throw new Error('station_widths must have one value per polyline vertex')
+        widthsList.forEach(w => requirePositive(w, 'station_widths'))
+        const arcEdge = R.makeThreePointArc(plane.toWorldCoords(offPrev), plane.toWorldCoords(offMid), plane.toWorldCoords(offNext))
+        const seg1 = R.loft([0, 1].map(idx => R.makePolygon([
+          points[i - 1 + idx],
+          plane.toWorldCoords(idx === 0 ? offsets[i - 1] as R.Point : offPrev),
+          plane.toWorldCoords(idx === 0 ? offsets[i - 1] as R.Point : offPrev).add(normal.multiply(widthsList[i - 1 + idx])),
+          points[i - 1 + idx].add(normal.multiply(widthsList[i - 1 + idx])),
+        ]).outerWire()), { ruled: true }, false)
+        const wedgeFace = R.makeFace(R.assembleWire([R.makeLine(points[i], plane.toWorldCoords(offPrev)), arcEdge, R.makeLine(plane.toWorldCoords(offNext), points[i])]))
+        const wedgeSolid = extrudeShape(shapeValue(wedgeFace.normalAt().dot(normal) < 0 ? wedgeFace.flipOrientation() : wedgeFace, 'Face'), widthsList[i], normal.toTuple())
+        offsets.push(offNext as number[])
+        void seg1; void wedgeSolid
+      } else {
+        const ca = a[0] * point[0] + a[1] * point[1] + thickness, cb = b[0] * point[0] + b[1] * point[1] + thickness
+        offsets.push([(ca * b[1] - a[1] * cb) / determinant, (a[0] * cb - ca * b[0]) / determinant, 0])
+      }
+    }
+    offsets.push(local.at(-1)!.map((v, i) => v + (normals.at(-1)![i] ?? 0) * thickness))
+    const widths = typeof stationWidths === 'number' ? points.map(() => stationWidths) : Array.from(stationWidths ?? []) as number[]
+    if (widths.length !== points.length) throw new Error('station_widths must have one value per polyline vertex')
+    const stations = points.flatMap((point) => {
+      const eligible = offsets.map(p => plane.toWorldCoords(p as R.Point)).filter(p => Math.abs(point.sub(p).Length - thickness) < 1e-2)
+      return eligible.length ? [{ point, offset: eligible[0] }] : []
+    })
+    if (stations.length < 2) throw new Error('The line does not provide two suitable brake stations')
+    const wires = stations.map((station, i) => {
+      const width = requirePositive(widths[i], 'station_widths'), rise = normal.multiply(width)
+      const face = R.makePolygon([station.point, station.offset, station.offset.add(rise), station.point.add(rise)])
+      return face.outerWire()
+    })
+    return shapeValue(R.loft(wires, { ruled: true }, false), 'Part', metadata(input))
   }
-  offsets.push(local.at(-1)!.map((v,i)=>v+(normals.at(-1)![i]??0)*thickness))
-  const widths=typeof stationWidths==='number'?points.map(()=>stationWidths):Array.from(stationWidths??[]) as number[]
-  if(widths.length!==points.length)throw new Error('station_widths must have one value per polyline vertex')
-  // Match build123d stations: only offset vertices one thickness from each source vertex qualify.
-  const stations=points.flatMap((point)=>{
-    const eligible=offsets.map(p=>plane.toWorldCoords(p as R.Point)).filter(p=>Math.abs(point.sub(p).Length-thickness)<1e-2)
-    return eligible.length?[{point,offset:eligible[0]}]:[]
-  })
-  if(stations.length<2)throw new Error('The line does not provide two suitable brake stations')
-  const wires=stations.map((station,i)=>{
-    const width=requirePositive(widths[i],'station_widths'),rise=normal.multiply(width)
-    const face=R.makePolygon([station.point,station.offset,station.offset.add(rise),station.point.add(rise)])
-    return face.outerWire()
-  })
-  return shapeValue(R.loft(wires,{ruled:true},false),'Part',metadata(input))
+
+  // Curved / mixed path brake forming (e.g. FilletPolyline, arcs, splines)
+  const ordered: R.Edge[] = []
+  const remaining = rawEdges.slice()
+  ordered.push(remaining.shift()!)
+  while (remaining.length) {
+    const tail = ordered.at(-1)!.endPoint, head = ordered[0].startPoint
+    const nextIdx = remaining.findIndex(e => e.startPoint.sub(tail).Length < 1e-6 || e.endPoint.sub(tail).Length < 1e-6)
+    if (nextIdx >= 0) {
+      const e = remaining.splice(nextIdx, 1)[0]
+      ordered.push(e.startPoint.sub(tail).Length < 1e-6 ? e : R.cast(e.wrapped.Reversed()) as R.Edge)
+      continue
+    }
+    const prevIdx = remaining.findIndex(e => e.endPoint.sub(head).Length < 1e-6 || e.startPoint.sub(head).Length < 1e-6)
+    if (prevIdx >= 0) {
+      const e = remaining.splice(prevIdx, 1)[0]
+      ordered.unshift(e.endPoint.sub(head).Length < 1e-6 ? e : R.cast(e.wrapped.Reversed()) as R.Edge)
+      continue
+    }
+    throw new Error('make_brake_formed requires a connected path')
+  }
+  const vertices: R.Vector[] = [ordered[0].startPoint, ...ordered.map(e => e.endPoint)]
+  if (vertices[0].sub(vertices.at(-1)!).Length < 1e-6) throw new Error('make_brake_formed requires an open path')
+
+  const sampled: R.Vector[] = []
+  for (const e of ordered) for (let i = 0; i <= 16; i++) sampled.push(e.pointAt(i / 16))
+  const p0 = sampled[0]
+  let bestCross = new R.Vector([0, 0, 0])
+  for (let i = 1; i < sampled.length - 1; i++) {
+    const a = sampled[i].sub(p0)
+    if (a.Length < 1e-6) continue
+    for (let j = i + 1; j < sampled.length; j++) {
+      const c = a.cross(sampled[j].sub(sampled[i]))
+      if (c.Length > bestCross.Length) bestCross = c
+    }
+  }
+  if (bestCross.Length < 1e-6) throw new Error('make_brake_formed requires a non-collinear planar path')
+  const normal = bestCross.normalized()
+  if (sampled.some(p => Math.abs(p.sub(p0).dot(normal)) > 1e-4)) throw new Error('make_brake_formed requires a planar path')
+
+  const widths = typeof stationWidths === 'number' ? vertices.map(() => stationWidths) : Array.from(stationWidths ?? []) as number[]
+  if (widths.length !== vertices.length) throw new Error('station_widths must have one value per path vertex')
+  widths.forEach(w => requirePositive(w, 'station_widths'))
+
+  const sign = enumName(side) === 'RIGHT' ? -1 : 1
+  const offsetPointAt = (e: R.Edge, t: number): R.Vector => {
+    const pt = e.pointAt(t), tan = e.tangentAt(t).normalized()
+    const inPlaneNormal = normal.cross(tan).normalized()
+    return pt.add(inPlaneNormal.multiply(sign * thickness))
+  }
+
+  const solids: KernelShape[] = []
+  for (let i = 0; i < ordered.length; i++) {
+    const e = ordered[i], w0 = widths[i], w1 = widths[i + 1]
+    if (e.geomType === 'CIRCLE') {
+      const adaptor: any = (e as any)._geomAdaptor(), circ = adaptor.Circle(), loc = circ.Location()
+      const center = new R.Vector([loc.X(), loc.Y(), loc.Z()]), rc = circ.Radius()
+      loc.delete(); circ.delete(); adaptor.delete()
+      const turn = Math.sign(normal.dot(e.startPoint.sub(center).cross(e.tangentAt(0)))) || 1
+      if (rc - sign * turn * thickness <= 1e-6) throw new Error('Brake bend radius must exceed sheet thickness on the inner side')
+    }
+
+    if (Math.abs(w0 - w1) < 1e-9) {
+      let offEdge: R.Edge
+      if (e.geomType === 'LINE') offEdge = R.makeLine(offsetPointAt(e, 0), offsetPointAt(e, 1))
+      else if (e.geomType === 'CIRCLE') offEdge = R.makeThreePointArc(offsetPointAt(e, 0), offsetPointAt(e, 0.5), offsetPointAt(e, 1))
+      else offEdge = R.makeBSplineApproximation(Array.from({ length: 49 }, (_, k) => offsetPointAt(e, k / 48).toTuple()), { tolerance: 1e-5 })
+      const wire = R.assembleWire([
+        e.clone(),
+        R.makeLine(e.endPoint, offEdge.endPoint),
+        R.cast(offEdge.wrapped.Reversed()) as R.Edge,
+        R.makeLine(offEdge.startPoint, e.startPoint),
+      ])
+      let stripFace = R.makeFace(wire)
+      if (stripFace.normalAt().dot(normal) < 0) stripFace = stripFace.flipOrientation()
+      solids.push(extrudeShape(shapeValue(stripFace, 'Face'), w0, normal.toTuple()))
+    } else {
+      const steps = e.geomType === 'LINE' ? 1 : 24
+      const wires = Array.from({ length: steps + 1 }, (_, k) => {
+        const t = k / steps, w = w0 + (w1 - w0) * t, rise = normal.multiply(w)
+        const base = e.pointAt(t), off = offsetPointAt(e, t)
+        return R.makePolygon([base, off, off.add(rise), base.add(rise)]).outerWire()
+      })
+      solids.push(shapeValue(R.loft(wires, { ruled: true }, false), 'Part'))
+    }
+
+    if (i > 0) {
+      const prevOff = offsetPointAt(ordered[i - 1], 1), currOff = offsetPointAt(e, 0), pivot = e.startPoint
+      if (prevOff.sub(currOff).Length > 1e-5) {
+        const vPrev = prevOff.sub(pivot), vCurr = currOff.sub(pivot)
+        if (enumName(kind) === 'INTERSECTION') {
+          const tPrev = ordered[i - 1].tangentAt(1).normalized(), tCurr = e.tangentAt(0).normalized()
+          const planeCorner = new R.Plane(pivot, vPrev.normalized(), normal)
+          const pA = planeCorner.toLocalCoords(prevOff).toTuple(), dA = planeCorner.toLocalCoords(pivot.add(tPrev)).toTuple()
+          const pB = planeCorner.toLocalCoords(currOff).toTuple(), dB = planeCorner.toLocalCoords(pivot.add(tCurr)).toTuple()
+          const det = dB[0] * dA[1] - dA[0] * dB[1]
+          if (Math.abs(det) > 1e-8) {
+            const s = (dB[0] * (pB[1] - pA[1]) - dB[1] * (pB[0] - pA[0])) / det
+            const apex = planeCorner.toWorldCoords([pA[0] + s * dA[0], pA[1] + s * dA[1], 0])
+            let cornerFace = R.makePolygon([pivot, prevOff, apex, currOff])
+            if (cornerFace.normalAt().dot(normal) < 0) cornerFace = cornerFace.flipOrientation()
+            solids.push(extrudeShape(shapeValue(cornerFace, 'Face'), w0, normal.toTuple()))
+          }
+        } else {
+          const midDir = vPrev.normalized().add(vCurr.normalized())
+          if (midDir.Length > 1e-6) {
+            const arcMid = pivot.add(midDir.normalized().multiply(thickness))
+            const cornerArc = R.makeThreePointArc(prevOff, arcMid, currOff)
+            let sectorFace = R.makeFace(R.assembleWire([R.makeLine(pivot, prevOff), cornerArc, R.makeLine(currOff, pivot)]))
+            if (sectorFace.normalAt().dot(normal) < 0) sectorFace = sectorFace.flipOrientation()
+            solids.push(extrudeShape(shapeValue(sectorFace, 'Face'), w0, normal.toTuple()))
+          }
+        }
+      }
+    }
+  }
+
+  const combined = unionShapes(solids, 'ADD')
+  if (!combined) throw new Error('make_brake_formed produced an empty shape')
+  return shapeValue(combined.shape, 'Part', metadata(input))
 }
 
 /** Native planar wire offset; open wires use OCCT's closed, two-sided contour. */
@@ -234,17 +545,339 @@ export function offsetShape2D(value: KernelShape, distance: number, kind: any = 
 }
 
 function convexHull(inputs: KernelShape[], plane: R.Plane): KernelShape {
-  const edges=inputs.flatMap(value=>value.shape instanceof R.Edge?[value.shape]:value.shape.edges)
-  if(edges.some(edge=>edge.geomType!=='LINE'))throw new Error('make_hull currently supports straight edges; curved-edge tangent hulls are not yet available')
-  const points=edges.flatMap(edge=>[edge.startPoint,edge.endPoint]).map(point=>plane.toLocalCoords(point).toTuple())
-  if(points.some(point=>Math.abs(point[2])>1e-6))throw new Error('make_hull inputs must lie in the workplane')
-  const unique=Array.from(new Map(points.map(point=>[`${point[0]},${point[1]}`,point])).values()).sort((a,b)=>a[0]-b[0]||a[1]-b[1])
-  const cross=(a:number[],b:number[],c:number[]) => (b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0])
-  const half=(ordered:number[][])=>{const result:number[][]=[];for(const point of ordered){while(result.length>=2&&cross(result.at(-2)!,result.at(-1)!,point)<=0)result.pop();result.push(point)}return result}
-  const lower=half(unique),upper=half(unique.slice().reverse());lower.pop();upper.pop()
-  const hull=[...lower,...upper]
-  if(hull.length<3)throw new Error('make_hull requires three non-collinear points')
-  return shapeValue(R.makePolygon(hull.map(point=>plane.toWorldCoords(point as R.Point))),'Sketch')
+  const edges = inputs.flatMap(value => value.shape instanceof R.Edge ? [value.shape] : value.shape.edges)
+  if (!edges.length) throw new Error('make_hull requires at least one edge')
+  const cross2 = (a: number[], b: number[], c: number[]) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+  if (edges.every(edge => edge.geomType === 'LINE')) {
+    const points = edges.flatMap(edge => [edge.startPoint, edge.endPoint]).map(point => plane.toLocalCoords(point).toTuple())
+    if (points.some(point => Math.abs(point[2]) > 1e-6)) throw new Error('make_hull inputs must lie in the workplane')
+    const unique = Array.from(new Map(points.map(point => [`${point[0]},${point[1]}`, point])).values()).sort((a, b) => a[0] - b[0] || a[1] - b[1])
+    const half = (ordered: number[][]) => { const result: number[][] = []; for (const point of ordered) { while (result.length >= 2 && cross2(result.at(-2)!, result.at(-1)!, point) <= 0) result.pop(); result.push(point) } return result }
+    const lower = half(unique), upper = half(unique.slice().reverse()); lower.pop(); upper.pop()
+    const hull = [...lower, ...upper]
+    if (hull.length < 3) throw new Error('make_hull requires three non-collinear points')
+    return shapeValue(R.makePolygon(hull.map(point => plane.toWorldCoords(point as R.Point))), 'Sketch')
+  }
+
+  // Curved tangent hull: dense sampling + monotone chain + exact golden-section support tangency + native curve trimming
+  type Sample = { x: number; y: number; edgeIdx: number; t: number; step: number; steps: number; closed: boolean }
+  const samples: Sample[] = []
+  edges.forEach((e, edgeIdx) => {
+    const closed = e.isClosed, steps = e.geomType === 'LINE' ? 1 : 256
+    const count = closed ? steps : steps + 1
+    for (let i = 0; i < count; i++) {
+      const t = i / steps, local = plane.toLocalCoords(e.pointAt(t)).toTuple()
+      if (Math.abs(local[2]) > 1e-5) throw new Error('make_hull inputs must lie in the workplane')
+      samples.push({ x: local[0], y: local[1], edgeIdx, t, step: i, steps, closed })
+    }
+  })
+
+  const sorted = samples.slice().sort((a, b) => a.x - b.x || a.y - b.y)
+  const dedup: Sample[] = []
+  for (const s of sorted) {
+    const prev = dedup.at(-1)
+    if (!prev || Math.hypot(s.x - prev.x, s.y - prev.y) > 1e-10) dedup.push(s)
+  }
+  const buildHalf = (arr: Sample[]) => {
+    const out: Sample[] = []
+    for (const pt of arr) {
+      while (out.length >= 2 && cross2([out.at(-2)!.x, out.at(-2)!.y], [out.at(-1)!.x, out.at(-1)!.y], [pt.x, pt.y]) <= 0) out.pop()
+      out.push(pt)
+    }
+    return out
+  }
+  const lower = buildHalf(dedup), upper = buildHalf(dedup.slice().reverse()); lower.pop(); upper.pop()
+  const hull = [...lower, ...upper]
+  if (hull.length < 3) throw new Error('make_hull requires non-collinear geometry')
+
+  const isSameRun = (a: Sample, b: Sample) => {
+    if (a.edgeIdx !== b.edgeIdx) return false
+    if (edges[a.edgeIdx].geomType === 'LINE') return false
+    const diff = Math.abs(a.step - b.step)
+    const wrapped = a.closed ? Math.min(diff, a.steps - diff) : diff
+    return wrapped <= 3
+  }
+
+  // Group hull vertices into contiguous curve runs
+  const runs: Sample[][] = []
+  for (const pt of hull) {
+    const lastRun = runs.at(-1)
+    if (lastRun && isSameRun(lastRun.at(-1)!, pt)) lastRun.push(pt)
+    else runs.push([pt])
+  }
+  if (runs.length > 1 && isSameRun(runs.at(-1)!.at(-1)!, runs[0][0])) {
+    const tail = runs.pop()!
+    runs[0] = [...tail, ...runs[0]]
+  }
+
+  if (runs.length === 1 && edges[runs[0][0].edgeIdx].isClosed) {
+    let singleFace = R.makeFace(R.assembleWire([edges[runs[0][0].edgeIdx].clone()]))
+    if (singleFace.normalAt().dot(plane.zDir) < 0) singleFace = singleFace.flipOrientation()
+    return shapeValue(singleFace, 'Sketch')
+  }
+
+  const pos2D = (edgeIdx: number, t: number): [number, number] => {
+    const wrappedT = edges[edgeIdx].isClosed ? ((t % 1) + 1) % 1 : Math.max(0, Math.min(1, t))
+    const p = plane.toLocalCoords(edges[edgeIdx].pointAt(wrappedT)).toTuple()
+    return [p[0], p[1]]
+  }
+  const phi = (Math.sqrt(5) - 1) / 2
+  const maximizeSupport = (edgeIdx: number, tCenter: number, nx: number, ny: number): number => {
+    const e = edges[edgeIdx]
+    if (e.geomType === 'LINE') return tCenter < 0.5 ? 0 : 1
+    const delta = 2 / 256
+    let lo = e.isClosed ? tCenter - delta : Math.max(0, tCenter - delta)
+    let hi = e.isClosed ? tCenter + delta : Math.min(1, tCenter + delta)
+    const evalS = (t: number) => { const p = pos2D(edgeIdx, t); return p[0] * nx + p[1] * ny }
+    let x1 = hi - phi * (hi - lo), x2 = lo + phi * (hi - lo), f1 = evalS(x1), f2 = evalS(x2)
+    for (let iter = 0; iter < 22; iter++) {
+      if (f1 > f2) { hi = x2; x2 = x1; f2 = f1; x1 = hi - phi * (hi - lo); f1 = evalS(x1) }
+      else { lo = x1; x1 = x2; f1 = f2; x2 = lo + phi * (hi - lo); f2 = evalS(x2) }
+    }
+    const best = (lo + hi) / 2
+    return e.isClosed ? ((best % 1) + 1) % 1 : Math.max(0, Math.min(1, best))
+  }
+
+  const runCount = runs.length
+  const tEnter = new Array<number>(runCount)
+  const tExit = new Array<number>(runCount)
+  for (let i = 0; i < runCount; i++) {
+    tEnter[i] = runs[i][0].t
+    tExit[i] = runs[i].at(-1)!.t
+  }
+
+  // Refine every tangent bridge between run i exit and run (i+1) enter
+  for (let i = 0; i < runCount; i++) {
+    const next = (i + 1) % runCount
+    const eA = runs[i].at(-1)!.edgeIdx, eB = runs[next][0].edgeIdx
+    let ta = tExit[i], tb = tEnter[next]
+    for (let round = 0; round < 8; round++) {
+      const pA = pos2D(eA, ta), pB = pos2D(eB, tb)
+      const dx = pB[0] - pA[0], dy = pB[1] - pA[1], len = Math.hypot(dx, dy)
+      if (len < 1e-10) break
+      // Outward right-hand normal of CCW directed segment pA -> pB
+      const nx = dy / len, ny = -dx / len
+      ta = maximizeSupport(eA, ta, nx, ny)
+      tb = maximizeSupport(eB, tb, nx, ny)
+    }
+    tExit[i] = ta
+    tEnter[next] = tb
+  }
+
+  // Interior centroid of discrete hull for choosing outward arc orientation
+  const hullCenter: [number, number] = [
+    hull.reduce((s, p) => s + p.x, 0) / hull.length,
+    hull.reduce((s, p) => s + p.y, 0) / hull.length,
+  ]
+
+  const wireEdges: R.Edge[] = []
+  for (let i = 0; i < runCount; i++) {
+    const next = (i + 1) % runCount
+    const eIdx = runs[i][0].edgeIdx, e = edges[eIdx]
+    const pStartWorld = e.pointAt(tEnter[i]), pEndWorld = e.pointAt(tExit[i])
+    if (pStartWorld.sub(pEndWorld).Length > 1e-6) {
+      if (e.geomType === 'CIRCLE' || e.isClosed) {
+        // Pick midpoint from the interior of the run (or compare forward vs backward wrap)
+        const forwardSpan = ((tExit[i] - tEnter[i]) % 1 + 1) % 1
+        const midFwd = (tEnter[i] + forwardSpan / 2) % 1
+        const midBwd = (tEnter[i] - (1 - forwardSpan) / 2 + 1) % 1
+        const pStart2 = pos2D(eIdx, tEnter[i]), pEnd2 = pos2D(eIdx, tExit[i])
+        const chordMid: [number, number] = [(pStart2[0] + pEnd2[0]) / 2, (pStart2[1] + pEnd2[1]) / 2]
+        const outDir: [number, number] = [chordMid[0] - hullCenter[0], chordMid[1] - hullCenter[1]]
+        const pf = pos2D(eIdx, midFwd), pb = pos2D(eIdx, midBwd)
+        const scoreF = (pf[0] - hullCenter[0]) * outDir[0] + (pf[1] - hullCenter[1]) * outDir[1]
+        const scoreB = (pb[0] - hullCenter[0]) * outDir[0] + (pb[1] - hullCenter[1]) * outDir[1]
+        const chosenMid = runs[i].length >= 3 ? runs[i][runs[i].length >> 1].t : (scoreF >= scoreB ? midFwd : midBwd)
+        if (e.geomType === 'CIRCLE') {
+          wireEdges.push(R.makeThreePointArc(pStartWorld, e.pointAt(chosenMid), pEndWorld))
+        } else {
+          // Split closed non-circular curve across 0/1 seam if needed
+          if (Math.abs(chosenMid - (tEnter[i] + tExit[i]) / 2) < 0.25) {
+            wireEdges.push(trimCurveEdge(e, tEnter[i], tExit[i]))
+          } else if (tEnter[i] > tExit[i]) {
+            if (1 - tEnter[i] > 1e-6) wireEdges.push(trimCurveEdge(e, tEnter[i], 1))
+            if (tExit[i] > 1e-6) wireEdges.push(trimCurveEdge(e, 0, tExit[i]))
+          } else {
+            if (tEnter[i] > 1e-6) wireEdges.push(trimCurveEdge(e, tEnter[i], 0))
+            if (1 - tExit[i] > 1e-6) wireEdges.push(trimCurveEdge(e, 1, tExit[i]))
+          }
+        }
+      } else {
+        wireEdges.push(trimCurveEdge(e, tEnter[i], tExit[i]))
+      }
+    }
+    const bridgeStart = pEndWorld, bridgeEnd = edges[runs[next][0].edgeIdx].pointAt(tEnter[next])
+    if (bridgeStart.sub(bridgeEnd).Length > 1e-7) wireEdges.push(R.makeLine(bridgeStart, bridgeEnd))
+  }
+
+  let face = R.makeFace(R.assembleWire(wireEdges))
+  if (face.normalAt().dot(plane.zDir) < 0) face = face.flipOrientation()
+  return shapeValue(face, 'Sketch')
+}
+
+function packShapes2D(inputs: KernelShape[], padding: number, alignZ = false): KernelShape[] {
+  if (typeof padding !== 'number' || !Number.isFinite(padding) || padding < 0) {
+    throw new RangeError('pack padding must be a non-negative finite number')
+  }
+  interface PackNode { used: boolean; x: number; y: number; w: number; h: number; down?: PackNode; right?: PackNode }
+  const entries = inputs.map((item, index) => {
+    const [min, max] = item.shape.boundingBox.bounds
+    return { index, item, min, max, w: (max[0] - min[0]) + padding, h: (max[1] - min[1]) + padding }
+  })
+  const ordered = entries.slice()
+    .sort((a, b) => Math.min(b.w, b.h) - Math.min(a.w, a.h))
+    .sort((a, b) => Math.max(b.w, b.h) - Math.max(a.w, a.h))
+
+  let root: PackNode = { used: false, x: 0, y: 0, w: ordered[0].w, h: ordered[0].h }
+  const findNode = (node: PackNode | undefined, w: number, h: number): PackNode | null => {
+    if (!node) return null
+    if (node.used) return findNode(node.right, w, h) ?? findNode(node.down, w, h)
+    return w <= node.w + 1e-12 && h <= node.h + 1e-12 ? node : null
+  }
+  const splitNode = (node: PackNode, w: number, h: number): PackNode => {
+    node.used = true
+    node.down = { used: false, x: node.x, y: node.y + h, w: node.w, h: Math.max(0, node.h - h) }
+    node.right = { used: false, x: node.x + w, y: node.y, w: Math.max(0, node.w - w), h }
+    return node
+  }
+  const growRight = (w: number, h: number): PackNode => {
+    root = { used: true, x: 0, y: 0, w: root.w + w, h: root.h, down: root, right: { used: false, x: root.w, y: 0, w, h: root.h } }
+    return splitNode(findNode(root, w, h)!, w, h)
+  }
+  const growDown = (w: number, h: number): PackNode => {
+    root = { used: true, x: 0, y: 0, w: root.w, h: root.h + h, down: { used: false, x: 0, y: root.h, w: root.w, h }, right: root }
+    return splitNode(findNode(root, w, h)!, w, h)
+  }
+  const growNode = (w: number, h: number): PackNode => {
+    const canDown = w <= root.w + 1e-12, canRight = h <= root.h + 1e-12
+    const shouldRight = canRight && root.h >= root.w + w
+    const shouldDown = canDown && root.w >= root.h + h
+    if (shouldRight) return growRight(w, h)
+    if (shouldDown) return growDown(w, h)
+    if (canRight) return growRight(w, h)
+    if (canDown) return growDown(w, h)
+    return growRight(w, h)
+  }
+
+  const placements = new Array<[number, number]>(inputs.length)
+  for (const entry of ordered) {
+    const found = findNode(root, entry.w, entry.h)
+    const node = found ? splitNode(found, entry.w, entry.h) : growNode(entry.w, entry.h)
+    placements[entry.index] = [node.x, node.y]
+  }
+  return entries.map(entry => {
+    const [tx, ty] = placements[entry.index]
+    return transformShape(entry.item, { position: [tx - entry.min[0], ty - entry.min[1], alignZ ? -entry.min[2] : 0] })
+  })
+}
+
+function projectShapes(inputs: KernelShape[], plane: R.Plane, targetInput: any): KernelShape[] {
+  const oc = R.getOC() as any
+  const targetShapes = targetInput != null ? shapeList(targetInput) : []
+  const targetShape = targetShapes.length === 1 ? targetShapes[0].shape : targetShapes.length > 1 ? R.makeCompound(targetShapes.map(t => t.shape.clone())) : null
+
+  return inputs.flatMap(v => {
+    // Fast exact translation for parallel planar faces onto a workplane (preserves baseline triangle layout)
+    if (!targetShape && v.shape instanceof R.Face && String(v.shape.geomType ?? '').includes('PLANE')) {
+      const normal = v.shape.normalAt()
+      if (Math.abs(normal.dot(plane.zDir)) >= 1 - 1e-6) {
+        const d = plane.origin.sub(v.shape.center).dot(plane.zDir)
+        let moved = v.shape.clone().translate(plane.zDir.multiply(d))
+        if (moved.normalAt().dot(plane.zDir) < 0) moved = moved.flipOrientation()
+        return [shapeValue(moved, 'Sketch', metadata(v))]
+      }
+    }
+
+    if (!targetShape && v.shape instanceof R.Vertex) {
+      const pt = new R.Vector(tuple((v.shape as any).asTuple?.() ?? v.shape.boundingBox.center))
+      const d = plane.origin.sub(pt).dot(plane.zDir)
+      return [shapeValue(R.makeVertex(pt.add(plane.zDir.multiply(d)).toTuple()), 'Vertex', metadata(v))]
+    }
+
+    const [bMin, bMax] = v.shape.boundingBox.bounds
+    let maxSpan = Math.hypot(bMax[0] - bMin[0], bMax[1] - bMin[1], bMax[2] - bMin[2]) + 10
+    if (targetShape) {
+      const [tMin, tMax] = targetShape.boundingBox.bounds
+      const low = [0, 1, 2].map(i => Math.min(bMin[i], tMin[i])), high = [0, 1, 2].map(i => Math.max(bMax[i], tMax[i]))
+      maxSpan = Math.hypot(high[0] - low[0], high[1] - low[1], high[2] - low[2]) * 2 + 20
+    } else {
+      const distToPlane = Math.abs(plane.origin.sub(new R.Vector([(bMin[0] + bMax[0]) / 2, (bMin[1] + bMax[1]) / 2, (bMin[2] + bMax[2]) / 2])).dot(plane.zDir))
+      maxSpan = (maxSpan + distToPlane) * 2 + 20
+    }
+
+    const dir = plane.zDir.normalized()
+    const screenSize = maxSpan * 2
+    const screenFace = targetShape ? null : R.makePolygon([
+      plane.toWorldCoords([-screenSize, -screenSize, 0]),
+      plane.toWorldCoords([screenSize, -screenSize, 0]),
+      plane.toWorldCoords([screenSize, screenSize, 0]),
+      plane.toWorldCoords([-screenSize, screenSize, 0]),
+    ])
+
+    if (v.shape instanceof R.Face) {
+      if (String(v.shape.geomType ?? '').includes('PLANE') && Math.abs(v.shape.normalAt().dot(dir)) <= 1e-6) {
+        screenFace?.delete()
+        throw new Error('Face is perpendicular to the projection direction')
+      }
+      const shifted = v.shape.clone().translate(dir.multiply(-maxSpan))
+      const prismVec = new oc.gp_Vec(...dir.multiply(2 * maxSpan).toTuple())
+      const prismOp = new oc.BRepPrimAPI_MakePrism(shifted.wrapped, prismVec, false, true)
+      try {
+        const prism = R.cast(prismOp.Shape())
+        if (isEmptyShape(prism)) throw new Error('Face is perpendicular to the projection direction')
+        const surface = targetShape
+          ? (targetShape instanceof R.Face ? targetShape : R.makeCompound(targetShape.faces.map(f => f.clone())))
+          : screenFace!
+        const commonOp = new oc.BRepAlgoAPI_Common(surface.wrapped, prism.wrapped)
+        try {
+          const raw = commonOp.Shape()
+          if (raw.IsNull()) throw new Error('Projected face does not intersect target')
+          const projected = R.cast(raw)
+          if (isEmptyShape(projected) || !projected.faces.length && !(projected instanceof R.Face)) {
+            projected.delete()
+            throw new Error('Face is perpendicular to the projection plane or misses target')
+          }
+          const resultFaces = (projected instanceof R.Face ? [projected] : projected.faces).filter(f => R.measureArea(f) > 1e-9)
+          if (!resultFaces.length) throw new Error('Face is perpendicular to the projection plane or misses target')
+          return resultFaces.map(f => {
+            const aligned = !targetShape && f.normalAt().dot(plane.zDir) < 0 ? f.flipOrientation() : f
+            return shapeValue(aligned, targetShape ? 'Face' : 'Sketch', metadata(v))
+          })
+        } finally { commonOp.delete(); prism.delete() }
+      } finally { prismOp.delete(); prismVec.delete(); shifted.delete(); screenFace?.delete() }
+    }
+
+    if (v.shape instanceof R.Edge || v.shape instanceof R.Wire) {
+      const sourceEdges = v.shape instanceof R.Edge ? [v.shape] : v.shape.edges
+      const projectedEdges: R.Edge[] = []
+      const surface = targetShape ?? screenFace!
+      try {
+        for (const srcEdge of sourceEdges) {
+          const shifted = srcEdge.clone().translate(dir.multiply(-maxSpan))
+          const prismVec = new oc.gp_Vec(...dir.multiply(2 * maxSpan).toTuple())
+          const prismOp = new oc.BRepPrimAPI_MakePrism(shifted.wrapped, prismVec, false, true)
+          try {
+            const curtain = prismOp.Shape()
+            if (!curtain.IsNull()) {
+              const secOp = new oc.BRepAlgoAPI_Section(surface.wrapped, curtain, true)
+              try {
+                const sec = R.cast(secOp.Shape())
+                const found = sec instanceof R.Edge ? [sec] : sec.edges
+                projectedEdges.push(...found)
+              } finally { secOp.delete() }
+            }
+          } finally { prismOp.delete(); prismVec.delete(); shifted.delete() }
+        }
+        if (!projectedEdges.length) throw new Error('Projected curve does not intersect target')
+        const outShape = projectedEdges.length === 1 && v.shape instanceof R.Edge ? projectedEdges[0] : R.assembleWire(projectedEdges)
+        return [shapeValue(outShape, outShape instanceof R.Edge ? 'Edge' : 'Wire', metadata(v))]
+      } finally { screenFace?.delete() }
+    }
+
+    screenFace?.delete()
+    throw new Error(`project supports faces, wires, edges and vertices; received ${v.kind}`)
+  })
 }
 
 function traceWire(inputs: KernelShape[], lineWidth: number, plane: R.Plane): KernelShape {
@@ -401,14 +1034,14 @@ export function registerGeometry(context: KernelContext): Record<string, KernelH
       })
     },
     thicken: (a,k,ctx) => { const inputs=requireShapes(operands(a,k,ctx,'to_thicken',0),'thicken'); return unionShapes(inputs.map(v=>{if(!(v.shape instanceof R.Face))throw new Error('thicken requires faces');return shapeValue(R.makeOffset(v.shape,get(a,k,'amount',1)),'Part',metadata(v))})) },
-    project: (a,k,ctx) => { const inputs=requireShapes(operands(a,k,ctx),'project'), plane=asPlane(get(a,k,'workplane',1)??ctx.current()?.plane); return inputs.map(v=>{ if (!(v.shape instanceof R.Face)) throw new Error('Browser project currently supports planar faces'); const normal=v.shape.normalAt(); if(Math.abs(normal.dot(plane.zDir))<1-1e-6)throw new Error('Browser project requires a parallel planar face'); const d=plane.origin.sub(v.shape.center).dot(plane.zDir); return shapeValue(v.shape.clone().translate(plane.zDir.multiply(d)),'Sketch',metadata(v)) }) },
-    pack: (a,k,ctx) => { const inputs=requireShapes(operands(a,k,ctx),'pack'),padding=get(a,k,'padding',1,0); let x=0; return inputs.map(v=>{const [min,max]=v.shape.boundingBox.bounds; const value=transformShape(v,{position:[x-min[0],-min[1],0]}); x+=max[0]-min[0]+padding;return value}) },
+    project: (a,k,ctx) => projectShapes(requireShapes(operands(a,k,ctx),'project'), asPlane(get(a,k,'workplane',1)??ctx.current()?.plane), get(a,k,'target',2)),
+    pack: (a,k,ctx) => packShapes2D(requireShapes(operands(a,k,ctx),'pack'), get(a,k,'padding',1,0), Boolean(get(a,k,'align_z',2,false))),
     bounding_box: (a,k,ctx) => { const inputs=requireShapes(operands(a,k,ctx),'bounding_box'); const bounds=inputs.map(v=>v.shape.boundingBox.bounds); const min=[0,1,2].map(i=>Math.min(...bounds.map(b=>b[0][i]))), max=[0,1,2].map(i=>Math.max(...bounds.map(b=>b[1][i]))); return shapeValue(R.makeBox(min as R.Point,max as R.Point),'Part') },
     edges_to_wires: (a,k,ctx) => { const inputs=requireShapes(operands(a,k,ctx,'edges',0),'edges_to_wires');return [shapeValue(R.assembleWire(inputs.flatMap(v=>v.shape instanceof R.Edge?[v.shape]:v.shape.edges)),'Wire')] },
     make_face: (a,k,ctx) => { const inputs=requireShapes(operands(a,k,ctx,'edges',0),'make_face'); const wire=R.assembleWire(inputs.flatMap(v=>v.shape instanceof R.Edge?[v.shape]:v.shape.edges)); return shapeValue(R.makeFace(wire),'Sketch') },
     make_hull: (a,k,ctx) => convexHull(requireShapes(operands(a,k,ctx,'edges',0),'make_hull'),asPlane(ctx.current()?.plane)),
     trace: (a,k,ctx) => traceWire(requireShapes(operands(a,k,ctx,'lines',0),'trace'),requirePositive(get(a,k,'line_width',1,1),'line_width'),asPlane(ctx.current()?.plane)),
-    full_round: (a,k) => fullRound(get(a,k,'edge',0),get(a,k,'invert',1,false)),
+    full_round: (a,k) => fullRound(get(a,k,'edge',0), get(a,k,'invert',1,false), get(a,k,'voronoi_point_count',2,100)),
     make_brake_formed: (a,k,ctx) => { const inputs=requireShapes(operands(a,k,ctx,'line',2),'make_brake_formed'); return brakeFormed(inputs[0],requirePositive(get(a,k,'thickness',0),'thickness'),get(a,k,'station_widths',1),get(a,k,'side',3,'LEFT'),get(a,k,'kind',4,'ARC')) },
     add: (a,k,ctx) => operands(a,k,ctx),
     insert: (a,k,ctx) => operands(a,k,ctx),

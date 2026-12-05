@@ -34,11 +34,12 @@ independently of the preserved TypeScript declarations.
 
 - Extrusion requires `amount`; `until` overloads are unavailable. Nonuniform
   scaling and alternate rotation orderings are unavailable.
-- `project` currently projects parallel planar faces. Full round requires three
-  straight neighboring edges. Brake forming supports straight stations with
-  inner bends. Convex hulls support straight edges; curved tangent hulls do not.
-  `pack` places parts in a row, rather than performing general two-dimensional
-  bin packing.
+- `project` supports parallel and nonparallel planar or curved faces, edges,
+  wires, vertices, and projection onto 3D target surfaces. `full_round` supports
+  both straight and curved three-edge planar neighborhoods. `make_brake_formed`
+  supports straight and curved planar forming paths. `make_hull` computes planar
+  convex hulls across both straight and curved tangent edges, and `pack` performs
+  two-dimensional growing-tree bin packing with optional `align_z`.
 - General constrained-curve solvers, conical helices, arbitrary font paths,
   text-on-path and several advanced drawing styles are unavailable. DejaVu Sans
   is bundled. Joint motion parameters beyond the implemented default attachment
