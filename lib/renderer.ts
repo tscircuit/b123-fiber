@@ -188,10 +188,13 @@ export function createBuild123dRoot(options: Build123dRootOptions = {}): Build12
     },
     unmount() {
       if (disposed) return
-      reconciler.flushSyncFromReconciler(() => reconciler.updateContainerSync(null, root, null, null))
-      finish()
-      container.listeners.clear()
-      disposed = true
+      try {
+        reconciler.flushSyncFromReconciler(() => reconciler.updateContainerSync(null, root, null, null))
+        finish()
+      } finally {
+        container.listeners.clear()
+        disposed = true
+      }
     },
   }
 }

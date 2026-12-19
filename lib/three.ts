@@ -70,9 +70,10 @@ export function frameCadCamera(camera: THREE.OrthographicCamera, bounds: RenderR
   const up = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 1)
   const projectedWidth = Math.abs(right.x) * size.x + Math.abs(right.y) * size.y + Math.abs(right.z) * size.z
   const projectedHeight = Math.abs(up.x) * size.x + Math.abs(up.y) * size.y + Math.abs(up.z) * size.z
-  const height = Math.max(projectedHeight, projectedWidth / Math.max(aspect, 0.01), diagonal * 0.18) * 1.28
-  camera.left = -height * aspect / 2
-  camera.right = height * aspect / 2
+  const safeAspect = Number.isFinite(aspect) ? Math.max(aspect, 0.01) : 1
+  const height = Math.max(projectedHeight, projectedWidth / safeAspect, diagonal * 0.18) * 1.28
+  camera.left = -height * safeAspect / 2
+  camera.right = height * safeAspect / 2
   camera.top = height / 2
   camera.bottom = -height / 2
   camera.near = Math.max(diagonal * 0.001, 0.0001)
@@ -83,10 +84,11 @@ export function frameCadCamera(camera: THREE.OrthographicCamera, bounds: RenderR
 
 /** Change viewport aspect without changing orbit, pan, or zoom. */
 export function resizeCadCamera(camera: THREE.OrthographicCamera, aspect: number): void {
+  const safeAspect = Number.isFinite(aspect) ? Math.max(aspect, 0.01) : 1
   const halfHeight = (camera.top - camera.bottom) / 2
   const centerX = (camera.left + camera.right) / 2
-  camera.left = centerX - halfHeight * Math.max(aspect, 0.01)
-  camera.right = centerX + halfHeight * Math.max(aspect, 0.01)
+  camera.left = centerX - halfHeight * safeAspect
+  camera.right = centerX + halfHeight * safeAspect
   camera.updateProjectionMatrix()
 }
 

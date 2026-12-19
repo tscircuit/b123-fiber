@@ -215,7 +215,14 @@ export class NativeClient {
 
   /** Lazily initialize the local WebAssembly kernel. No geometry service is needed. */
   get ready(): Promise<BrowserKernel> {
-    return this.kernelPromise ??= BrowserKernel.create(this.options)
+    if (!this.kernelPromise) {
+      const pending = BrowserKernel.create(this.options).catch((error) => {
+        if (this.kernelPromise === pending) this.kernelPromise = undefined
+        throw error
+      })
+      this.kernelPromise = pending
+    }
+    return this.kernelPromise
   }
 
   /** Local compatibility inventory, including available and unsupported bindings. */

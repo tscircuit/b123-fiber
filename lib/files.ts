@@ -43,7 +43,7 @@ export function fileBlob(value: NativeBinaryInput | string): Blob {
 }
 
 export function fileName(value: NativeBinaryInput | string, fallback = 'model.bin'): string {
-  return typeof value === 'object' && value !== null && 'name' in value && typeof value.name === 'string'
+  return typeof value === 'object' && value !== null && 'name' in value && typeof value.name === 'string' && value.name.trim().length > 0
     ? value.name : fallback
 }
 
