@@ -1,5 +1,6 @@
 import * as R from 'replicad'
 import type { MeshData, RenderOptions } from '../types'
+import { extrudeUntil } from './extrude-until'
 import { isKernelShape, shapeList, shapeValue, type KernelContext, type KernelHandler, type KernelShape } from './types'
 
 const radians = (angle: number) => angle * Math.PI / 180
@@ -310,9 +311,43 @@ export function registerGeometry(context: KernelContext): Record<string, KernelH
     },
     ConvexPolyhedron: (a,k) => primitive(convexPolyhedron(Array.from(get(a,k,'points',0)??[])),'ConvexPolyhedron',a,{align:get(a,k,'align',2,'NONE'),...k},1,2),
     Vertex: (a,k) => shapeValue(R.makeVertex(k.v !== undefined ? tuple(k.v) : a.length === 1 ? tuple(a[0]) : tuple(a)), 'Vertex'),
+    'Solid.extrude_until': (a, k) => {
+      const profile = get(a, k, 'profile', 0), target = get(a, k, 'target', 1)
+      const dir = get(a, k, 'direction', 2), until = get(a, k, 'until', 3, 'NEXT')
+      if (!isKernelShape(profile) || !(profile.shape instanceof R.Face)) throw new Error('Solid.extrude_until requires a face')
+      if (!isKernelShape(target)) throw new Error('Solid.extrude_until requires a solid target')
+      if (dir == null) throw new Error('Solid.extrude_until requires a direction')
+      const solid = extrudeUntil(profile.shape, target.shape, tuple(dir), enumName(until) ?? '', false)
+      return shapeValue(solid, 'Solid', metadata(profile))
+    },
     extrude: (a,k,ctx) => {
-      const inputs = requireShapes(operands(a,k,ctx,'to_extrude',0),'extrude'), amount = get(a,k,'amount',1)
-      if (amount === undefined) throw new Error('extrude currently requires amount; until extrusion is unavailable in browser bindings')
+      const amount = get(a,k,'amount',1)
+      if (amount == null) {
+        const current = ctx.current()
+        const until = get(a, k, 'until', 3)
+        if (until == null) throw new Error('extrude requires amount or until')
+        if (get(a, k, 'taper', 6, 0)) throw new Error('extrude until with taper is unavailable')
+        const target = get(a, k, 'target', 4) ?? (current?.kind === 'BuildPart' ? current.shape : null)
+        if (!isKernelShape(target)) throw new Error('extrude until requires a solid target or an existing BuildPart')
+        const profile = get(a, k, 'to_extrude', 0) ?? current?.pending
+        const dir = get(a, k, 'dir', 2)
+        const axis = dir == null ? undefined : tuple(dir)
+        const directions = get(a, k, 'both', 5, false) ? [false, true] : [false]
+        const solids: KernelShape[] = []
+        for (const input of requireShapes(shapeList(profile), 'extrude until')) {
+          const faces = input.shape instanceof R.Face ? [input.shape] : input.shape.faces
+          if (!faces.length || input.shape.solids.length) throw new Error('extrude until requires a face or sketch')
+          for (const face of faces) for (const reverse of directions) {
+            const solid = extrudeUntil(face, target.shape, axis, enumName(until) ?? '', reverse)
+            solids.push(shapeValue(solid, 'Part', metadata(input)))
+          }
+        }
+        const result = unionShapes(solids)!
+        if (get(a, k, 'clean', 7, true)) result.shape = result.shape.simplify()
+        if (current) current.pending = []
+        return result
+      }
+      const inputs = requireShapes(operands(a,k,ctx,'to_extrude',0),'extrude')
       const results = inputs.map(input => {
         const taper = get(a,k,'taper',6,0)
         const make=(distance:number)=>{

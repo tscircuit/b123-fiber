@@ -32,8 +32,15 @@ and `detect_primitives`, `import_svg_as_buildline_code`, and `export_to_pcbway`.
 Current limitations include the following. This list describes runtime behavior,
 independently of the preserved TypeScript declarations.
 
-- Extrusion requires `amount`; `until` overloads are unavailable. Nonuniform
-  scaling and alternate rotation orderings are unavailable.
+- `extrude` accepts `amount` or `until`. With no amount, use a planar face or
+  sketch and a solid or compound target. A `BuildPart` can supply its pending
+  sketch and existing part. `Solid.extrude_until` takes a face, target and
+  direction and defaults to `Until.NEXT`. `NEXT` and `LAST` stop at the near and
+  far surfaces along the extrusion direction. `PREVIOUS` and `FIRST` do the
+  same in reverse. See the [tested cross sections](https://github.com/tscircuit/b123-fiber/blob/main/tests/snapshots/extrude-until.svg).
+  A single limiting surface must span each profile. Partial or branching
+  contacts, nonplanar profiles and tapered `until` extrusions are unsupported.
+- Nonuniform scaling and alternate rotation orderings are unavailable.
 - `project` currently projects parallel planar faces. Full round requires three
   straight neighboring edges. Brake forming supports straight stations with
   inner bends. Convex hulls support straight edges; curved tangent hulls do not.
