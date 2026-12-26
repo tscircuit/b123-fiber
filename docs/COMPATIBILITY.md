@@ -61,3 +61,26 @@ native image, the browser image and its exact pixel difference. Separate browser
 regression baselines protect the new implementation; they do not erase the
 historical comparison. Small native mass-property and curved-surface
 triangulation differences are recorded in the report.
+
+## Guided and multisection sweeps
+
+The [section views](../tests/snapshots/sweep-sections.svg) come from
+[intersections of the generated solids](../tests/kernel-sweep.test.ts).
+The middle panel uses the same path and rectangle twice. A fixed normal keeps
+the end face parallel to the starting face. A moving frame turns with the path.
+
+![XZ sections through three profiles and a bend, followed by three XY cuts through a guided sweep](../tests/snapshots/sweep-sections.svg)
+
+- Supply a wire, an edge or connected edges as the path. For a tapered part,
+  pass at least two faces or closed wires in station order and set
+  `multisection: true`. One pipe builder interpolates the profiles.
+- Pass a finite nonzero `normal` for a fixed frame or an auxiliary edge or
+  wire as `binormal` for a rotating frame. The guide is matched by normalized
+  arc length. Choose one frame control. Without either, `is_frenet` selects
+  the frame. Corners accept `TRANSFORMED`, `RIGHT` and `ROUND`.
+- In `Solid.sweep` the guide or direction argument is called `mode`.
+  In `Solid.sweep_multi` it is called `binormal`. Set `make_solid` to false
+  on either factory for an uncapped shell.
+- Single-section solids retain holes. Multisection and uncapped sweeps
+  reject inner contours. The root operation builds solids from closed
+  sections. Sweeping open edges into faces remains outside this support.

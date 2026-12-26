@@ -101,8 +101,6 @@ describe('browser OpenCascade geometry', () => {
     const box=context.invoke('Box',[2,3,4]),scaled=context.invoke('scale',[],{objects:box,by:2,about:[10,0,0]})[0]
     expect(meshShape(scaled).volume).toBeCloseTo(192,7)
     expect(scaled.shape.boundingBox.center[0]).toBeCloseTo(-10,7)
-    expect(()=>context.invoke('sweep',[],{multisection:true})).toThrow(/not yet available/)
-    expect(()=>context.invoke('sweep',[],{normal:[0,0,1]})).toThrow(/not yet available/)
   })
   test('uses canonical positional hole depth and countersink angle',()=>{
     const sink=context.invoke('CounterSinkHole',[1,2,8,90])

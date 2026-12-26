@@ -1,4 +1,5 @@
 import * as R from 'replicad'
+import { sweepProfiles, sweepShapes } from './sweep'
 import type { MeshData, RenderOptions } from '../types'
 import { isKernelShape, shapeList, shapeValue, type KernelContext, type KernelHandler, type KernelShape } from './types'
 
@@ -296,6 +297,24 @@ function convexPolyhedron(vertices: any[]): R.Solid {
 
 export function registerGeometry(context: KernelContext): Record<string, KernelHandler> {
   const oc = context.oc
+  function solidSweep(multiple: boolean): KernelHandler {
+    return (a, k) => {
+      const sections = sweepShapes(get(a, k, multiple ? 'profiles' : 'section', 0), 'section')
+      const path = sweepShapes(get(a, k, 'path', 1), 'path')
+      if (!multiple && sections.length !== 1) throw new Error('Solid.sweep requires one section')
+      const guide = multiple ? get(a, k, 'binormal', 4) : get(a, k, 'mode', 5)
+      const makeSolid = get(a, k, 'make_solid', multiple ? 2 : 3, true)
+      const result = sweepProfiles(oc, sections, path, {
+        multisection: multiple, makeSolid,
+        innerWires: multiple ? [] : sweepShapes(get(a, k, 'inner_wires', 2), 'inner wire'),
+        frenet: get(a, k, 'is_frenet', multiple ? 3 : 4, false),
+        transition: multiple ? 'TRANSFORMED' : enumName(get(a, k, 'transition', 6, 'TRANSFORMED'))!,
+        normal: guide == null || isKernelShape(guide) ? undefined : tuple(guide),
+        binormal: isKernelShape(guide) ? guide : undefined,
+      }, unionShapes)
+      return { ...result, kind: makeSolid ? 'Solid' : 'Shell' }
+    }
+  }
   const handlers: Record<string, KernelHandler> = {
     Box: (a, k) => { const x = requirePositive(get(a,k,'length',0), 'length'), y = requirePositive(get(a,k,'width',1), 'width'), z = requirePositive(get(a,k,'height',2), 'height'); return primitive(R.makeBox([0,0,0],[x,y,z]), 'Box', a,k,3,4) },
     Cylinder: (a,k) => { const r = requirePositive(get(a,k,'radius',0),'radius'), h = requirePositive(get(a,k,'height',1),'height'), arc = get(a,k,'arc_size',2,360); return primitive(made(new oc.BRepPrimAPI_MakeCylinder(r,h,radians(arc))), 'Cylinder',a,k,3,4) },
@@ -337,31 +356,27 @@ export function registerGeometry(context: KernelContext): Record<string, KernelH
       try { const results = inputs.map(v => shapeValue(made(new oc.BRepPrimAPI_MakeRevol(v.shape.wrapped,ax,radians(arc),true)),'Part',metadata(v))); if (ctx.current()) ctx.current()!.pending = []; return unionShapes(results)! } finally { ax.delete() }
     },
     loft: (a,k,ctx) => { const inputs = requireShapes(operands(a,k,ctx,'sections',0),'loft'); const wires = inputs.flatMap(faceWires); if (wires.length < 2) throw new Error('loft requires at least two sections'); const value = shapeValue(R.loft(wires,{ruled:get(a,k,'ruled',1,false)},false),'Part'); if (ctx.current()) ctx.current()!.pending=[]; return value },
-    sweep: (a,k,ctx) => {
-      if(get(a,k,'multisection',2,false))throw new Error('Sweep multisection profiles are not yet available')
-      if(get(a,k,'normal',5)!=null || get(a,k,'binormal',6)!=null)throw new Error('Sweep normal and binormal guides are not yet available')
-      const current = ctx.current(); const pathInput = get(a,k,'path',1) ?? current?.pending.at(-1)
-      const pathShapes = shapeList(pathInput), path = pathShapes[0]?.shape instanceof R.Wire ? pathShapes[0].shape : pathShapes[0] ? R.assembleWire(pathShapes[0].shape.edges) : null
-      const profiles = get(a,k,'sections',0) !== undefined ? shapeList(get(a,k,'sections',0)) : (current?.pending ?? []).filter(v => !pathShapes.some(p=>p.shape.isSame(v.shape)))
-      if (!path || !profiles.length) throw new Error('sweep requires a profile and a path')
-      const values = profiles.map(profile => {
-        const wires=profile.shape instanceof R.Face?[profile.shape.clone().outerWire(),...profile.shape.clone().innerWires()]:faceWires(profile)
-        const swept=wires.map(wire=>{
-          const operation=new oc.BRepOffsetAPI_MakePipeShell(path.wrapped)
-          try{
-            operation.SetMode(get(a,k,'is_frenet',3,false))
-            const transition=enumName(get(a,k,'transition',4,'TRANSFORMED'))
-            operation.SetTransitionMode(transition==='ROUND'?oc.BRepBuilderAPI_TransitionMode.BRepBuilderAPI_RoundCorner:transition==='RIGHT'?oc.BRepBuilderAPI_TransitionMode.BRepBuilderAPI_RightCorner:oc.BRepBuilderAPI_TransitionMode.BRepBuilderAPI_Transformed)
-            operation.Add(wire.wrapped,false,false);operation.Build()
-            if(!operation.MakeSolid())throw new Error('OpenCascade could not close the swept profile')
-            return shapeValue(R.cast(operation.Shape()),'Part')
-          }finally{operation.delete()}
-        })
-        return unionShapes(swept,'SUBTRACT')!
-      })
+    sweep: (a, k, ctx) => {
+      const current = ctx.current()
+      const path = sweepShapes(get(a, k, 'path', 1) ?? current?.pending.at(-1), 'path')
+      const sections = get(a, k, 'sections', 0)
+      const profiles = sections == null
+        ? (current?.pending ?? []).filter(v => !path.some(p => p.shape.isSame(v.shape)))
+        : sweepShapes(sections, 'section')
+      const normal = get(a, k, 'normal', 5)
+      const binormal = get(a, k, 'binormal', 6)
+      if (binormal != null && !isKernelShape(binormal)) throw new TypeError('sweep binormal requires an edge or wire')
+      const result = sweepProfiles(oc, profiles, path, {
+        multisection: get(a, k, 'multisection', 2, false),
+        frenet: get(a, k, 'is_frenet', 3, false),
+        transition: enumName(get(a, k, 'transition', 4, 'TRANSFORMED'))!,
+        normal: normal == null ? undefined : tuple(normal), binormal,
+      }, unionShapes)
       if (current) current.pending = []
-      return unionShapes(values)!
+      return result
     },
+    'Solid.sweep': solidSweep(false),
+    'Solid.sweep_multi': solidSweep(true),
     fillet: (a,k,ctx) => { const selected=shapeList(get(a,k,'objects',0)), body=owner(selected,ctx), radius=requirePositive(get(a,k,'radius',1),'radius'); return shapeValue(body.shape.asShape3D().fillet(radius, selected.length ? finder => finder.inList(selected.map(v=>v.shape as R.Edge)) : undefined),'Part',metadata(body)) },
     chamfer: (a,k,ctx) => {
       const selected=shapeList(get(a,k,'objects',0)),body=owner(selected,ctx),length=requirePositive(get(a,k,'length',1),'length'),length2=get(a,k,'length2',2),angle=get(a,k,'angle',3),reference=get(a,k,'reference',4)

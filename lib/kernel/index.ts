@@ -102,7 +102,8 @@ export class BrowserKernel {
     this.context.replicad.setOC(this.context.oc)
     const handler = this.context.handlers[name]
     if (handler) {
-      const suppliedMode = kwargs.mode ?? (modeArgument[name] === undefined ? undefined : args[modeArgument[name]!])
+      // Solid.sweep uses mode for a guide curve or fixed direction.
+      const suppliedMode = name === 'Solid.sweep' ? undefined : kwargs.mode ?? (modeArgument[name] === undefined ? undefined : args[modeArgument[name]!])
       const mode = suppliedMode === undefined ? undefined : enumName(suppliedMode)
       if (mode && !['ADD', 'SUBTRACT', 'INTERSECT', 'REPLACE', 'PRIVATE'].includes(mode)) throw new TypeError(`Unsupported combination mode ${mode}`)
       const result = handler(args, kwargs, this.context)
