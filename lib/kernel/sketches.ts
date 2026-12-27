@@ -1,4 +1,5 @@
 import type { AnyShape, Drawing, Edge, Face, Plane, Point, Wire } from 'replicad'
+import { textFrames } from './text-path'
 import { isKernelShape, shapeValue, type KernelContext, type KernelHandler, type KernelShape } from './types'
 
 type P = [number, number, number]
@@ -561,7 +562,6 @@ export function registerSketches(ctx: KernelContext): Record<string, KernelHandl
       if (p.font_path) throw new Error('Text font_path requires registering that font with loadFont() first')
       if (enumName(p.font_style) !== 'REGULAR') throw new Error('Register a matching bold or italic font before requesting that Text font_style')
       if (!r.getFont(p.font)) throw new Error(`Font "${p.font}" is not loaded; call loadFont() before rendering text`)
-      if (p.path) throw new Error('Text following an edge path is not yet supported by the browser kernel')
       const font = r.getFont(p.font)!
       const path = font.getPath(String(p.txt), 0, 0, p.font_size)
       const [horizontal, vertical] = p.text_align.map(enumName)
@@ -577,7 +577,24 @@ export function registerSketches(ctx: KernelContext): Record<string, KernelHandl
         translation = plus(translation, [0, 1].map(i => { const a = enumName(align[i]); return a === 'MIN' ? -min[i]! : a === 'MAX' ? -max[i]! : a === 'CENTER' ? -(min[i]! + max[i]!) / 2 : 0 }).concat(0) as P)
       }
       const angle = (p.rotation ?? 0) * rad
-      const faces = fontFaces(ctx, path.commands, point => { const q = plus(point, translation); return local(ctx, [q[0] * Math.cos(angle) - q[1] * Math.sin(angle), q[0] * Math.sin(angle) + q[1] * Math.cos(angle), 0]) })
+      const workplane = plane(ctx)
+      const place = (x: number, y: number): P => tuple(workplane.toWorldCoords([x * Math.cos(angle) - y * Math.sin(angle), x * Math.sin(angle) + y * Math.cos(angle), 0]))
+      let faces: AnyShape[]
+      if (p.path == null) {
+        faces = fontFaces(ctx, path.commands, ([x, y]) => place(x + translation[0], y + translation[1]))
+      } else {
+        // Shape the entire string before dropping blanks to keep spacing and kerning.
+        const glyphs = font.getPaths(String(p.txt), 0, 0, p.font_size).filter(g => g.commands.length)
+        const centres = glyphs.map(g => { const box = g.getBoundingBox(); return (box.x1 + box.x2) / 2 })
+        const frames = textFrames(ctx, edge(p.path, ctx), workplane, p.position_on_path ?? 0, centres.map(x => x + translation[0]))
+        faces = glyphs.flatMap((glyph, i) => {
+          const { x, y, tx, ty } = frames[i]!
+          return fontFaces(ctx, glyph.commands, point => {
+            const dx = point[0] - centres[i]!, dy = point[1] + translation[1]
+            return place(x + dx * tx - dy * ty, y + dx * ty + dy * tx)
+          })
+        })
+      }
       if (!faces.length) throw new Error('Text has no visible glyph outlines')
       return Object.assign(compound(ctx, faces), { txt: String(p.txt), font_size: p.font_size, font: p.font, plane: ctx.current()?.plane })
     },

@@ -39,10 +39,16 @@ independently of the preserved TypeScript declarations.
   inner bends. Convex hulls support straight edges; curved tangent hulls do not.
   `pack` places parts in a row, rather than performing general two-dimensional
   bin packing.
-- General constrained-curve solvers, conical helices, arbitrary font paths,
-  text-on-path and several advanced drawing styles are unavailable. DejaVu Sans
-  is bundled. Joint motion parameters beyond the implemented default attachment
-  behavior fail explicitly.
+- `Text(path=...)` supports a single line on an edge or wire in the sketch
+  plane. `position_on_path` is a fraction of arc length (0 to 1). Each glyph
+  keeps its shape and follows the tangent at its baseline centre. At a corner
+  it follows the outgoing edge. Closed paths wrap. On open paths keep glyph
+  centres within the path, e.g. use `position_on_path=0.5` for centred text.
+  Tight bends can cause overlaps. No collision or spacing correction is applied.
+- General constrained-curve solvers, conical helices, arbitrary font paths
+  and several advanced drawing styles are unavailable. DejaVu Sans is bundled.
+  Joint motion parameters beyond the implemented default attachment behavior
+  fail explicitly.
 - `IntersectingLine` supports straight edges, polylines and straight-edge curve
   compounds. Curved targets and surface intersections fail explicitly. Like the
   pinned build123d implementation, it measures the nearest extended-axis
