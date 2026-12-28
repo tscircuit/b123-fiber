@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 810 468" width="810" height="468" role="img" aria-labelledby="title desc">
+  <title id="title">Circular geometry after two DXF round trips</title>
+  <desc id="desc">The first four panels show short and long arcs of opposing signs, each joined to a straight segment. The last two show a circular cutout and a 90-degree arc crossing zero. Orange dots mark the original arc endpoints.</desc>
+  <rect width="810" height="468" fill="#f4f7f9"/>
+  <g fill="#173046" font-family="sans-serif" font-size="15">
+    <text x="26" y="33" font-size="19" font-weight="bold">After two DXF round trips</text>
+    <circle cx="606" cy="27" r="4" fill="#c05219"/>
+    <text x="618" y="32">Original endpoints</text>
+    <g transform="translate(16 50)">
+      <rect width="251" height="189" rx="6" fill="white" stroke="#d0dce2"/>
+      <path d="M46.25 82.75 L162.25 82.75" fill="none" stroke="#94a8b2" stroke-dasharray="4 4"/>
+      <path d="M46.25 82.75 A123.25 123.25 0 0 0 162.25 82.75" fill="none" stroke="#076e78" stroke-width="3" stroke-linecap="round"/>
+      <path d="M162.25 82.75 L220.25 82.75" fill="none" stroke="#076e78" stroke-width="3" stroke-linecap="round"/>
+      <circle cx="46.25" cy="82.75" r="4" fill="#c05219"/>
+      <circle cx="162.25" cy="82.75" r="4" fill="#c05219"/>
+      <text x="126" y="176" text-anchor="middle">Bulge 0.25</text>
+    </g>
+    <g transform="translate(279 50)">
+      <rect width="251" height="189" rx="6" fill="white" stroke="#d0dce2"/>
+      <path d="M46.25 97.25 L162.25 97.25" fill="none" stroke="#94a8b2" stroke-dasharray="4 4"/>
+      <path d="M162.25 97.25 A123.25 123.25 0 0 0 46.25 97.25" fill="none" stroke="#076e78" stroke-width="3" stroke-linecap="round"/>
+      <path d="M162.25 97.25 L220.25 97.25" fill="none" stroke="#076e78" stroke-width="3" stroke-linecap="round"/>
+      <circle cx="46.25" cy="97.25" r="4" fill="#c05219"/>
+      <circle cx="162.25" cy="97.25" r="4" fill="#c05219"/>
+      <text x="126" y="176" text-anchor="middle">Bulge -0.25</text>
+    </g>
+    <g transform="translate(542 50)">
+      <rect width="251" height="189" rx="6" fill="white" stroke="#d0dce2"/>
+      <path d="M46.25 32 L162.25 32" fill="none" stroke="#94a8b2" stroke-dasharray="4 4"/>
+      <path d="M46.25 32 A72.5 72.5 0 1 0 162.25 32" fill="none" stroke="#076e78" stroke-width="3" stroke-linecap="round"/>
+      <path d="M162.25 32 L220.25 32" fill="none" stroke="#076e78" stroke-width="3" stroke-linecap="round"/>
+      <circle cx="46.25" cy="32" r="4" fill="#c05219"/>
+      <circle cx="162.25" cy="32" r="4" fill="#c05219"/>
+      <text x="126" y="176" text-anchor="middle">Bulge 2</text>
+    </g>
+    <g transform="translate(16 253)">
+      <rect width="251" height="189" rx="6" fill="white" stroke="#d0dce2"/>
+      <path d="M46.25 148 L162.25 148" fill="none" stroke="#94a8b2" stroke-dasharray="4 4"/>
+      <path d="M162.25 148 A72.5 72.5 0 1 0 46.25 148" fill="none" stroke="#076e78" stroke-width="3" stroke-linecap="round"/>
+      <path d="M162.25 148 L220.25 148" fill="none" stroke="#076e78" stroke-width="3" stroke-linecap="round"/>
+      <circle cx="46.25" cy="148" r="4" fill="#c05219"/>
+      <circle cx="162.25" cy="148" r="4" fill="#c05219"/>
+      <text x="126" y="176" text-anchor="middle">Bulge -2</text>
+    </g>
+    <g transform="translate(279 253)">
+      <rect width="251" height="189" rx="6" fill="white" stroke="#d0dce2"/>
+      <circle cx="126" cy="90" r="63" fill="none" stroke="#076e78" stroke-width="3" stroke-linecap="round"/>
+      <text x="126" y="176" text-anchor="middle">Circle, radius 1.75</text>
+    </g>
+    <g transform="translate(542 253)">
+      <rect width="251" height="189" rx="6" fill="white" stroke="#d0dce2"/>
+      <path d="M144.64 26.36 L144.64 153.64" fill="none" stroke="#94a8b2" stroke-dasharray="4 4"/>
+      <path d="M144.64 153.64 A90 90 0 0 0 144.64 26.36" fill="none" stroke="#076e78" stroke-width="3" stroke-linecap="round"/>
+      <circle cx="144.64" cy="26.36" r="4" fill="#c05219"/>
+      <circle cx="144.64" cy="153.64" r="4" fill="#c05219"/>
+      <text x="126" y="176" text-anchor="middle">Arc, 315&#176; to 45&#176;</text>
+    </g>
+  </g>
+</svg>

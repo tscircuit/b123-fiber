@@ -100,11 +100,23 @@ require conversion to ordinary paths before import. These cases fail explicitly.
 SVG planar face export preserves its native outlines; open wires and 3D edges
 are projected to XY with tolerance-controlled sampling.
 
-DXF import supports LINE, CIRCLE, ARC, ELLIPSE, LWPOLYLINE (including bulges),
-legacy straight POLYLINE, POINT, and SPLINE with fit points. Control-point-only
-splines, legacy POLYLINE bulges, text, blocks/INSERT, and other entities require
-conversion to supported entities. DXF export writes lines exactly and samples
-curved edges to polylines; it is not an analytic curve-preserving round trip.
+DXF import supports LINE, CIRCLE, ARC, ELLIPSE, LWPOLYLINE, POLYLINE, POINT,
+and SPLINE with fit points. In a legacy 2D POLYLINE, group 42 on a VERTEX
+sets the signed bulge of its outgoing segment. The last bulge applies only
+when the polyline is closed. These arcs support a +Z normal and a common
+elevation. Convert bulged 3D polylines, control-point-only splines, text,
+blocks/INSERT, and other unsupported entities before import.
+
+DXF export writes LINE and horizontal circular edges as LINE, ARC, or CIRCLE.
+Other curves still use sampled polylines. A wire can return as multiple
+entities on the same layer. Compare the resulting geometry because DXF
+arcs always run counterclockwise about +Z in this output.
+
+The teal curves below plot the emitted DXF entities after two import/export
+cycles using the inputs in [the circular DXF tests](../tests/dxf-curves.test.ts).
+Orange marks the input arc endpoints. Each panel fits its own geometry.
+
+![Signed bulges, a circular hole and an arc across zero degrees](./dxf-curves.svg)
 
 OBJ and GLTF/GLB contain actual OpenCascade tessellation, normals, and native
 face UV coordinates. The UV atlas and gutter packing options are not implemented.

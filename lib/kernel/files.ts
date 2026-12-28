@@ -2,6 +2,7 @@ import { zipSync, unzipSync, strToU8, strFromU8 } from 'fflate'
 import { Color as ThreeColor } from 'three'
 import { base64Bytes, bytesBase64, fileBlob, fileName, type NativeBinaryInput, type NativeFile, type NativeFileFormat, type NativeFileOptions, type NativeFileValue, type NativeImportOptions, type NativeExportOptions } from '../files'
 import type { Build123dPlan } from '../types'
+import { circularEntity, legacyWire, type DxfVertex } from './dxf-curves'
 import { isKernelShape, shapeList, shapeValue, type KernelContext, type KernelHandler, type KernelShape } from './types'
 
 const MAX_FILE_SIZE = 32 * 1024 * 1024
@@ -568,14 +569,24 @@ function importDxf(source: string, context: KernelContext): KernelShape[] {
       const sketch = pen.done().sketchOnPlane('XY') as any
       shape = typeof sketch.wires === 'function' ? sketch.wires() : sketch.wires
     } else if (type === 'POLYLINE') {
-      const vertices: [number, number, number][] = [], closed = !!(num(70) & 1)
+      const flags = num(70), vertices: DxfVertex[] = []
+      const elevation = num(30)
       while (index < pairs.length && pairs[index][0] === 0 && pairs[index][1] === 'VERTEX') {
-        index++; const vertex: [number, number, number] = [0, 0, 0]
-        while (index < pairs.length && pairs[index][0] !== 0) { const [group, raw] = pairs[index++]; if ([10, 20, 30].includes(group)) vertex[group / 10 - 1] = Number(raw); if (group === 42 && Number(raw)) throw new Error('DXF legacy POLYLINE bulges require conversion to LWPOLYLINE') }
+        index++
+        const vertex: DxfVertex = { point: [0, 0, 0], bulge: 0 }
+        while (index < pairs.length && pairs[index][0] !== 0) {
+          const [group, raw] = pairs[index++]
+          if (![10, 20, 30, 42].includes(group)) continue
+          const value = Number(raw)
+          if (!Number.isFinite(value)) throw new Error('Invalid DXF polyline vertex')
+          if (group === 42) vertex.bulge = value
+          else vertex.point[group / 10 - 1] = value
+        }
+        if (!(flags & (8 | 16 | 64)) && elevation !== 0) vertex.point[2] = elevation
         vertices.push(vertex)
       }
       if (pairs[index]?.[1] === 'SEQEND') index++
-      const edges = vertices.slice(1).map((point, i) => r.makeLine(vertices[i], point)); if (closed && vertices.length > 2) edges.push(r.makeLine(vertices.at(-1)!, vertices[0])); shape = r.assembleWire(edges)
+      shape = legacyWire(context, vertices, flags, [num(210), num(220), num(230, 1)])
     } else if (type === 'SPLINE') {
       const x = values(11), y = values(21), z = values(31)
       if (!x.length) throw new Error('DXF control-point splines require fit points in this WASM build')
@@ -613,6 +624,8 @@ function exportVector(format: 'svg' | 'dxf', shapes: KernelShape[], context: Ker
     const start = edge.startPoint.toTuple(), end = edge.endPoint.toTuple(), layer = item.label ?? '0'
     if (edge.geomType === 'LINE') output.push(0, 'LINE', 8, layer, 10, start[0], 20, start[1], 30, start[2], 11, end[0], 21, end[1], 31, end[2])
     else {
+      const entity = circularEntity(context, edge, layer)
+      if (entity) { output.push(...entity); continue }
       const count = Math.max(8, Math.min(65536, Math.ceil(edge.length / Math.sqrt(tolerance * Math.max(tolerance, edge.length)))))
       const points = Array.from({ length: count + 1 }, (_, index) => edge.pointAt(index / count).toTuple())
       output.push(0, 'LWPOLYLINE', 8, layer, 90, points.length, 70, edge.isClosed ? 1 : 0)
